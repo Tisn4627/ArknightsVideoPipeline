@@ -11,12 +11,14 @@ import json
 import logging
 import os
 import re
+import shutil
 from copy import deepcopy
+from datetime import datetime
 from typing import Any
 
 from arknights_video_pipeline.core.exceptions import ConfigError
 # utils 的深合并实现目前仅此一处使用，沿用其私有实现（见合并逻辑归属约定）
-from arknights_video_pipeline.core.utils import _deep_merge_dict
+from arknights_video_pipeline.core.utils import _deep_merge_dict, atomic_write_json
 
 logger = logging.getLogger(__name__)
 
@@ -103,16 +105,35 @@ class ConfigManager:
         try:
             with open(abs_path, "r", encoding="utf-8") as f:
                 return json.load(f)
-        except (json.JSONDecodeError, OSError) as exc:
+        except json.JSONDecodeError as exc:
+            # 损坏的配置文件不应让 GUI 直接拒绝启动（旧实现抛 ConfigError，
+            # 入口捕获后退出码 2，用户只能手改 JSON 自救）。这里把现场备份
+            # 下来后按默认值继续，至少保证程序可用且原始内容可回溯。
+            backup_path = f"{abs_path}.corrupt.{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            try:
+                os.replace(abs_path, backup_path)
+            except OSError as move_exc:
+                logger.error(f"备份损坏配置失败: {abs_path} - {move_exc}")
+                backup_path = "(备份失败)"
+            logger.error(
+                f"配置文件解析失败，已备份为 {backup_path} 并按默认值继续: "
+                f"{abs_path} - {exc}"
+            )
+            return None
+        except OSError as exc:
+            # 读取层面的硬失败（权限/设备错误）仍视为配置错误，交由入口提示
             raise ConfigError(f"配置文件读取失败: {abs_path} - {exc}") from exc
 
     def _save_json(self, path: str, data: dict[str, Any]) -> None:
         abs_path = self.resolve_path(path)
-        dir_path = os.path.dirname(abs_path)
-        if dir_path:
-            os.makedirs(dir_path, exist_ok=True)
-        with open(abs_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4, ensure_ascii=False)
+        # 覆盖前留一份 .bak：原子写已经能避免截断，但用户误操作（重置配置）
+        # 后仍需要一次可回退的机会
+        if os.path.exists(abs_path):
+            try:
+                shutil.copy2(abs_path, f"{abs_path}.bak")
+            except OSError as exc:
+                logger.warning(f"配置备份失败（不影响保存）: {abs_path} - {exc}")
+        atomic_write_json(abs_path, data)
 
     def load_json_file(self, path: str) -> dict[str, Any] | None:
         """公开方法：加载指定路径的 JSON 配置文件
@@ -138,6 +159,13 @@ class ConfigManager:
         )
         user_config = self._load_json(config_path)
         if user_config:
+            # 拼写错误的键会被静默合并进来并永远不生效，排障时极难发现，
+            # 因此对"不在默认配置里"的顶层键逐个告警（仍保留，不阻断）
+            unknown = sorted(set(user_config) - set(PIPELINE_DEFAULTS))
+            for key in unknown:
+                logger.warning(
+                    f"配置项 {key!r} 不在默认配置中，可能是拼写错误: {config_path}"
+                )
             # 以全新默认值为基底合并，而非当前内存状态：磁盘文件中缺失的键
             # （重置后默认化/删除的字段）不会残留，确保配置重置能真正清空旧值。
             self.pipeline = _deep_merge_dict(PIPELINE_DEFAULTS, user_config)
@@ -175,16 +203,28 @@ class ConfigManager:
         config_path = self.pipeline.get(config_key)
         if not config_path:
             return {}
+        abs_path = self.resolve_path(config_path)
+        if not os.path.exists(abs_path):
+            # 子配置被误删时静默返回空字典会让 GUI 显示"默认值"而磁盘无文件，
+            # 用户看不到任何异常，故补一条告警
+            logger.warning(f"子配置文件不存在，按空配置处理: {abs_path}")
+            return {}
         data = self._load_json(config_path)
         return data if data else {}
 
     # ── CLI 覆盖 ──────────────────────────────────────────
 
-    # 允许通过 CLI 覆盖的配置键白名单（修复 L3：防止任意键注入）
-    _ALLOWED_CLI_KEYS: frozenset[str] = frozenset(PIPELINE_DEFAULTS.keys()) | {
+    # 允许通过 CLI 覆盖的配置键白名单（修复 L3：防止任意键注入）。
+    # 改为惰性计算：类定义期快照不会随 PIPELINE_DEFAULTS 后续新增键更新。
+    _EXTRA_CLI_KEYS: frozenset[str] = frozenset({
         "video_compose_style",
         "video_compose_config",
-    }
+    })
+
+    @classmethod
+    def _allowed_cli_keys(cls) -> frozenset[str]:
+        """当前允许通过 CLI 覆盖的键集合（每次现算，跟随默认配置变化）"""
+        return frozenset(PIPELINE_DEFAULTS.keys()) | cls._EXTRA_CLI_KEYS
 
     def merge_cli_overrides(self, overrides: dict[str, Any]) -> None:
         """合并命令行参数覆盖，优先级最高
@@ -195,8 +235,9 @@ class ConfigManager:
 
         仅接受白名单内的键（修复 L3：防止任意键注入配置）。
         """
+        allowed = self._allowed_cli_keys()
         for key, value in overrides.items():
-            if key not in self._ALLOWED_CLI_KEYS:
+            if key not in allowed:
                 logger.warning(f"忽略未知的 CLI 配置键: {key}")
                 continue
             if value is not None:

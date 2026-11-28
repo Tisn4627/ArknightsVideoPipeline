@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime
 
+from arknights_video_pipeline.core.exceptions import CopilotBackendError
 from arknights_video_pipeline.core.utils import (
     PROJECT_ROOT,
     ensure_ffmpeg_in_path,
@@ -205,11 +206,17 @@ def run_maa_recognition(maa_path, video_path, timeout=None):
         ascii_video_path = video_path
         cleanup = None
 
+    # 供 finally 判断是否需要停止（异常可能发生在 Asst 构造之前）
+    asst = None
     try:
         # 加载MAA资源
         maa_abs_path = os.path.abspath(maa_path)
         if not Asst.load(path=maa_abs_path):
-            raise RuntimeError("MAA资源加载失败")
+            # 资源加载失败是确定性环境问题（路径错/版本不匹配），重试必然
+            # 同样失败，标记 retryable=False 让流水线直接失败
+            raise CopilotBackendError(
+                f"MAA资源加载失败: {maa_abs_path}", retryable=False
+            )
 
         logger.info("MAA资源加载成功")
 
@@ -273,6 +280,13 @@ def run_maa_recognition(maa_path, video_path, timeout=None):
 
         return result_json_path
     finally:
+        # 超时/异常退出时 MAA 实例可能仍在跑（其内部线程会继续占用
+        # MaaCore.dll 与视频句柄），尽力停止一次再清理临时文件
+        try:
+            if asst is not None and asst.running():
+                asst.stop()
+        except Exception as stop_exc:  # noqa: BLE001 - 清理失败不能掩盖原始异常
+            logger.warning(f"停止 MAA 实例失败: {stop_exc}")
         if cleanup is not None:
             cleanup()
 

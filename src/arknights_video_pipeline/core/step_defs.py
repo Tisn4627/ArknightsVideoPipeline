@@ -33,3 +33,14 @@ STEPS_BY_KEY: dict[str, StepDef] = {s.key: s for s in STEPS}
 
 # 按方法名索引
 STEPS_BY_METHOD: dict[str, StepDef] = {s.method: s for s in STEPS}
+
+# 输出文件键名到中文标签的映射（报告与控制台输出共用）。
+# 原先是 core/pipeline.py 与 service/report_model.py 各存一份，新增输出
+# 类型时容易只改一处导致标签不一致，故收敛为本模块的单一事实源。
+OUTPUT_LABELS: dict[str, str] = {
+    "copilot_json": "Copilot JSON",
+    "formation_text": "编队文本",
+    "actions_text": "操作文本",
+    "track_result": "跟踪结果",
+    "output_video": "输出视频",
+}

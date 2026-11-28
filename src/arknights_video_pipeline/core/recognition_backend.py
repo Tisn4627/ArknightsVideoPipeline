@@ -13,6 +13,7 @@ core.recognition_backend - Recognition 后端（默认）
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import threading
@@ -29,6 +30,8 @@ from arknights_video_pipeline.core.utils import PROJECT_ROOT as _PROJECT_ROOT_ST
 _PROJECT_ROOT = Path(_PROJECT_ROOT_STR)
 _DEFAULT_RESOURCE_DIR = _PROJECT_ROOT / "resource"
 _SRC_DIR = _PROJECT_ROOT / "src"
+
+logger = logging.getLogger(__name__)
 
 if "AVR_RESOURCE_DIR" not in os.environ:
     os.environ["AVR_RESOURCE_DIR"] = str(_DEFAULT_RESOURCE_DIR)
@@ -111,11 +114,46 @@ class RecognitionBackend:
 
     def __init__(self, config: dict):
         self._config = config or {}
-        # 超时后仍在后台运行的识别线程及其结果槽（见 recognize 的"续等"机制）。
-        # backend 实例在流水线重试循环外仅创建一次，实例状态可跨重试保留。
+        # 超时后仍在后台运行的识别线程及结果槽（见 recognize 的"续等"机制）。
+        # 键为视频绝对路径：同视频复用（续等），不同视频各自登记，避免
+        # 旧实现的单槽在批量场景下被覆盖后线程静默累积（每线程一套 ONNX 会话）。
+        self._workers: dict[str, tuple[threading.Thread, _WorkerState]] = {}
+        self._workers_lock = threading.Lock()
+        # 最近一次任务的镜像（诊断与既有测试读取这两个私有属性）
         self._worker: threading.Thread | None = None
         self._worker_video: str | None = None
         self._worker_state: _WorkerState | None = None
+
+    def close(self) -> None:
+        """尽力收拢仍在后台运行的识别线程（不强制终止）
+
+        识别线程是 daemon，进程退出不会阻塞；这里只做一次短等待并汇总
+        告警，让"超时后仍有识别在跑"这件事在日志里可见。
+        """
+        with self._workers_lock:
+            alive = [
+                (key, worker)
+                for key, (worker, _state) in self._workers.items()
+                if worker.is_alive()
+            ]
+        for key, worker in alive:
+            worker.join(0.1)
+            if worker.is_alive():
+                logger.warning(
+                    f"识别线程仍在后台运行（{os.path.basename(key)}），"
+                    "其产物可能稍后写入 cache/ 目录"
+                )
+        with self._workers_lock:
+            self._workers.clear()
+        self._worker = None
+        self._worker_video = None
+        self._worker_state = None
+
+    def __del__(self) -> None:  # pragma: no cover - 解释器退出路径
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def recognize(
         self,
@@ -148,15 +186,32 @@ class RecognitionBackend:
         # 仍在运行。此时重试不应重新启动识别——否则两个线程并行争抢 CPU
         # （各自更慢、更易连锁超时）、重复劳动、并发写同一输出文件——而是
         # 继续等待同一线程的进度并复用其结果（修复：超时重试 = 续等）。
-        resumable_worker = (
-            self._worker is not None
-            and self._worker.is_alive()
-            and self._worker_video == video_path
-        )
+        #
+        # 线程按视频路径登记：同视频续等，不同视频各自独立。旧实现用单槽，
+        # 处理下一个视频时会把仍在跑的旧线程从槽里挤掉，导致线程静默累积
+        # （每个线程一整套 ONNX 会话，数百 MB + 全部 CPU 线程）。
+        video_key = os.path.abspath(video_path)
+        resumable_worker: threading.Thread | None = None
+        resumable_state: _WorkerState | None = None
+        stale_alive: list[str] = []
+        with self._workers_lock:
+            entry = self._workers.get(video_key)
+            if entry is not None and entry[0].is_alive():
+                resumable_worker, resumable_state = entry
+            else:
+                # 清理已结束的登记，并记录仍在跑的其它视频（仅告警，不 kill：
+                # 它们可能已经跑到一半，成果仍可通过 cache/ 复用）
+                for key in list(self._workers):
+                    if not self._workers[key][0].is_alive():
+                        self._workers.pop(key, None)
+                stale_alive = [
+                    key for key, (worker, _state) in self._workers.items()
+                    if worker.is_alive()
+                ]
 
-        if resumable_worker:
-            worker = self._worker
-            state = self._worker_state
+        if resumable_worker is not None:
+            worker = resumable_worker
+            state = resumable_state  # type: ignore[assignment]
             worker.join(timeout)
             if worker.is_alive():
                 raise TimeoutError(
@@ -164,6 +219,13 @@ class RecognitionBackend:
                     "下次重试将续等该识别的进度而非重新开始"
                 )
         else:
+            for old_key in stale_alive:
+                logger.warning(
+                    "上一个识别任务仍在后台运行（%s），本次将并行执行，"
+                    "CPU/内存占用可能升高",
+                    os.path.basename(old_key),
+                )
+
             # VideoRecognitionPipeline 构造时自动调用 check_resource() 校验资源
             pipe = VideoRecognitionPipeline(
                 ocr_source=ocr_source,
@@ -176,8 +238,6 @@ class RecognitionBackend:
             # 成功的结果，并触发无意义重试）。超时后线程仍在后台继续跑完，
             # 其产物（cache/MaaAI_*.json）可通过 --copilot-json 复用。
             state = _WorkerState()
-            self._worker_video = video_path
-            self._worker_state = state
 
             def _run() -> None:
                 try:
@@ -196,7 +256,12 @@ class RecognitionBackend:
                 daemon=True,
                 name=f"recognition-{Path(video_path).stem}",
             )
+            with self._workers_lock:
+                self._workers[video_key] = (worker, state)
+            # 兼容镜像：诊断与既有测试读取这两个私有属性
             self._worker = worker
+            self._worker_video = video_key
+            self._worker_state = state
             worker.start()
             worker.join(timeout)
 
@@ -206,9 +271,11 @@ class RecognitionBackend:
                     "后台识别仍在继续，完成后可复用 cache/ 下产物"
                 )
 
-        # 线程已结束：取出结果并清理，防止下一次调用误入"续等"分支
+        # 线程已结束：取出结果并清理登记，防止下一次调用误入"续等"分支
         job_dict = state.job
         error = state.error
+        with self._workers_lock:
+            self._workers.pop(video_key, None)
         self._worker = None
         self._worker_video = None
         self._worker_state = None

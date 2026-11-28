@@ -81,6 +81,11 @@ def _get_effective_ffmpeg_dir() -> str | None:
     return None
 
 
+# 注册表回退失败只警告一次：该函数在每次子进程调用前都会执行，
+# 逐次告警会把日志刷满
+_REGISTRY_PATH_WARNED = False
+
+
 def ensure_ffmpeg_in_path() -> None:
     """确保 ffmpeg/ffprobe 在 PATH 中（Windows 注册表回退）
 
@@ -90,9 +95,13 @@ def ensure_ffmpeg_in_path() -> None:
     3. Windows 注册表 PATH 重建（ffmpeg 仍找不到时的回退）
 
     若 shutil.which 找不到 ffmpeg 或 ffprobe，则尝试从 Windows 注册表
-    重建 PATH 环境变量。非 Windows 环境或注册表读取失败时静默跳过。
+    重建 PATH 环境变量。非 Windows 环境或注册表读取失败时跳过（首次
+    失败会 warning，后续仅 debug）。
+
+    注意：本函数会修改进程级 os.environ["PATH"]，影响此后所有子进程的
+    可执行文件解析。ffmpeg_path 必须指向可信目录。
     """
-    global _FFMPEG_PATH_APPLIED
+    global _FFMPEG_PATH_APPLIED, _REGISTRY_PATH_WARNED
 
     # 应用配置的 FFmpeg 目录（仅执行一次，配置变更时由 set_ffmpeg_config 重置标志）
     with _FFMPEG_PATH_LOCK:
@@ -126,7 +135,14 @@ def ensure_ffmpeg_in_path() -> None:
             + winreg.ExpandEnvironmentStrings(user_path)
         )
     except Exception as exc:
-        logger.debug(f"从注册表重建 PATH 失败: {exc}")
+        # 失败原因对用户排障很关键（权限/非 Windows/编码），首次必须可见
+        if not _REGISTRY_PATH_WARNED:
+            _REGISTRY_PATH_WARNED = True
+            logger.warning(
+                f"从注册表重建 PATH 失败，将仅使用当前进程 PATH: {exc}"
+            )
+        else:
+            logger.debug(f"从注册表重建 PATH 失败: {exc}")
 
 
 # ── 项目根目录 ────────────────────────────────────────────
@@ -134,9 +150,17 @@ def ensure_ffmpeg_in_path() -> None:
 def _find_project_root() -> str:
     """动态查找项目根目录
 
-    优先向上查找 pyproject.toml（更鲁棒，对目录结构变化不敏感）；
-    若未找到则回退到基于 __file__ 的固定层级推导。
+    优先级：
+    1. 环境变量 AVP_PROJECT_ROOT（打包/嵌入运行时可显式指定）；
+    2. 向上查找 pyproject.toml（更鲁棒，对目录结构变化不敏感）；
+    3. 回退到基于 __file__ 的固定层级推导。
+
+    打包为单文件后 __file__ 位于临时解包目录，2/3 都会失效，因此保留
+    环境变量入口作为唯一的可靠覆盖方式。
     """
+    env_root = os.environ.get("AVP_PROJECT_ROOT", "").strip()
+    if env_root and os.path.isdir(env_root):
+        return os.path.abspath(env_root)
     # 基于当前文件向上查找 pyproject.toml
     current = os.path.dirname(os.path.abspath(__file__))
     for _ in range(6):  # 最多向上查找 6 层，避免无限循环
@@ -188,15 +212,19 @@ def resolve_project_path(path: str) -> str:
 # ── 共享配置加载 ──────────────────────────────────────────
 
 
-def _deep_merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    """递归深度合并字典，override 中的值覆盖 base"""
+def deep_merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """递归深度合并字典，override 中的值覆盖 base（不修改入参）"""
     result = deepcopy(base)
     for key, value in override.items():
         if key in result and isinstance(result[key], dict) and isinstance(value, dict):
-            result[key] = _deep_merge_dict(result[key], value)
+            result[key] = deep_merge_dict(result[key], value)
         else:
             result[key] = value
     return result
+
+
+# 兼容别名：config.py 等既有调用方仍以私有名导入
+_deep_merge_dict = deep_merge_dict
 
 
 def load_config(
@@ -239,6 +267,11 @@ def load_config(
         # 浅合并剩余键（跳过已深度合并的键，避免覆盖深度合并结果）
         for key, value in user_config.items():
             if key not in deep_merged_keys:
+                if key not in config:
+                    # 拼写错误的键会被静默并入配置却永远读不到，排障困难
+                    logger.warning(
+                        f"配置项 {key!r} 不在默认配置中，可能是拼写错误: {config_path}"
+                    )
                 config[key] = value
     else:
         config = deepcopy(default_config)
@@ -475,13 +508,49 @@ def validate_image_file(image_path: str) -> dict[str, Any]:
     }
 
 
-def write_text_file(path: str, content: str, encoding: str = "utf-8") -> None:
-    """写入文本文件，自动创建父目录"""
+def atomic_write_text(path: str, content: str, encoding: str = "utf-8") -> None:
+    """原子写入文本文件（写临时文件 → fsync → os.replace）
+
+    直接以 "w" 打开目标文件时，进程在写入过程中被强杀（GUI 的 os._exit、
+    任务管理器结束进程、断电）会留下截断文件；配置文件被截断后
+    ConfigManager 解析失败会导致 GUI 拒绝启动。改为先写同目录临时文件
+    再原子替换，任何时刻磁盘上的目标文件要么是旧内容、要么是新内容。
+
+    临时文件与目标同目录（os.replace 跨目录不保证原子），命名带 pid
+    以便并发写同一文件时互不覆盖。
+    """
     dir_path = os.path.dirname(path)
     if dir_path:
         os.makedirs(dir_path, exist_ok=True)
-    with open(path, "w", encoding=encoding) as f:
-        f.write(content)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding=encoding) as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        # os.replace 成功后临时文件已不存在；写入/替换失败时清理残留
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def atomic_write_json(
+    path: str,
+    data: Any,
+    encoding: str = "utf-8",
+    indent: int = 4,
+) -> None:
+    """原子写入 JSON 文件（序列化在内存完成，失败时不留半截文件）"""
+    content = json.dumps(data, ensure_ascii=False, indent=indent)
+    atomic_write_text(path, content, encoding=encoding)
+
+
+def write_text_file(path: str, content: str, encoding: str = "utf-8") -> None:
+    """写入文本文件，自动创建父目录（原子写，见 atomic_write_text）"""
+    atomic_write_text(path, content, encoding=encoding)
 
 
 def read_json_file(path: str, encoding: str = "utf-8") -> Any:
@@ -495,12 +564,8 @@ def write_json_file(
     data: Any,
     encoding: str = "utf-8",
 ) -> None:
-    """写入 JSON 文件，自动创建父目录"""
-    dir_path = os.path.dirname(path)
-    if dir_path:
-        os.makedirs(dir_path, exist_ok=True)
-    with open(path, "w", encoding=encoding) as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
+    """写入 JSON 文件，自动创建父目录（原子写，见 atomic_write_json）"""
+    atomic_write_json(path, data, encoding=encoding)
 
 
 # ── 格式化 ────────────────────────────────────────────────

@@ -14,7 +14,12 @@ class PipelineError(Exception):
 
 
 class PipelineStepError(PipelineError):
-    """单个步骤执行失败"""
+    """单个步骤执行失败
+
+    ``cause`` 保留被包装的原始异常：步骤层为统一错误处理会把各种异常
+    收敛成 PipelineStepError（便于 CLI 单点捕获），但排障时需要原始类型
+    才能区分"超时/配置错/数据错"。``to_dict`` 供报告序列化使用。
+    """
 
     def __init__(
         self,
@@ -25,7 +30,27 @@ class PipelineStepError(PipelineError):
     ) -> None:
         self.step_index = step_index
         self.cause = cause
+        self.message = message
         super().__init__(message, step_name)
+
+    def __str__(self) -> str:
+        if self.cause is None:
+            return self.message
+        cause_text = str(self.cause)
+        # 包装时 message 通常就是 str(cause)，此时不重复拼接
+        if cause_text and cause_text != self.message:
+            return f"{self.message} (cause: {type(self.cause).__name__}: {cause_text})"
+        return f"{self.message} (cause: {type(self.cause).__name__})"
+
+    def to_dict(self) -> dict:
+        """序列化为报告友好的字典（含原始异常类型，便于事后排障）"""
+        return {
+            "error": self.message,
+            "step": self.step_name,
+            "step_index": self.step_index,
+            "cause_type": type(self.cause).__name__ if self.cause else None,
+            "cause": str(self.cause) if self.cause else None,
+        }
 
 
 class VideoValidationError(PipelineError):

@@ -42,7 +42,15 @@ class MAABackend:
                 **{k: v for k, v in cfg.items() if k not in ("maa_path", "output_dir")},
             }
             return video_to_copilot(video_path, sub_config, timeout=timeout)
+        except CopilotBackendError:
+            # video_to_copilot 内部已判定"确定性失败"（资源加载失败、任务创建
+            # 失败、结果文件缺失等）并标记 retryable=False，原样透传
+            raise
         except (ValueError, FileNotFoundError) as exc:
             # 配置/路径类错误（如 MAA 路径缺失、MaaCore.dll 不存在等）：
             # 重试无意义，标记为不可重试让流水线直接失败
             raise CopilotBackendError(str(exc), retryable=False) from exc
+        except RuntimeError as exc:
+            # 其余 RuntimeError 语义不明确（可能是瞬时失败），保持可重试；
+            # 确定性失败已在 video_to_copilot 内部转为 CopilotBackendError
+            raise CopilotBackendError(str(exc)) from exc

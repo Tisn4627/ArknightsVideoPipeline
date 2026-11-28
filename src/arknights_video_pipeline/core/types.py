@@ -37,7 +37,11 @@ class VideoInfo:
 
 @dataclass
 class StepResult:
-    """单个步骤执行结果"""
+    """单个步骤执行结果
+
+    状态流转约束（见 mark_* 方法）：PENDING/RUNNING → SUCCESS/FAILED/SKIPPED。
+    终态之间不允许互相改写，避免"失败被后续误标为成功"之类的静默错误。
+    """
     name: str
     description: str
     status: StepStatus = StepStatus.PENDING
@@ -46,20 +50,42 @@ class StepResult:
     output_files: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    # 用户显式 --skip-step 导致的跳过（区别于取消导致的跳过）。
+    # 原先 run() 用 description 文案比较来区分，改文案就会改变判定结果。
+    skipped_by_user: bool = False
+
+    _TERMINAL_STATUSES = (StepStatus.SUCCESS, StepStatus.FAILED, StepStatus.SKIPPED)
+
+    def _ensure_transition(self, target: StepStatus) -> bool:
+        """校验状态流转合法性；返回 True 表示是幂等重复设置，调用方可直接返回"""
+        if self.status == target:
+            return True
+        if self.status in self._TERMINAL_STATUSES:
+            raise ValueError(
+                f"步骤 {self.name} 已处于终态 {self.status.value}，"
+                f"不能再变更为 {target.value}"
+            )
+        return False
 
     def mark_running(self) -> None:
         self.status = StepStatus.RUNNING
 
     def mark_success(self, output_files: list[str] | None = None) -> None:
+        if self._ensure_transition(StepStatus.SUCCESS):
+            return
         self.status = StepStatus.SUCCESS
         if output_files:
             self.output_files = output_files
 
     def mark_failed(self, error: str) -> None:
+        if self._ensure_transition(StepStatus.FAILED):
+            return
         self.status = StepStatus.FAILED
         self.error = error
 
     def mark_skipped(self, reason: str = "") -> None:
+        if self._ensure_transition(StepStatus.SKIPPED):
+            return
         self.status = StepStatus.SKIPPED
         if reason:
             self.warnings.append(reason)
@@ -100,6 +126,8 @@ class PipelineReport:
                     "output_files": s.output_files,
                     "warnings": s.warnings,
                     "metadata": s.metadata,
+                    # 区分"用户显式跳过"与"取消/失败导致的跳过"
+                    "skipped_by_user": s.skipped_by_user,
                 }
                 for s in self.steps
             ],

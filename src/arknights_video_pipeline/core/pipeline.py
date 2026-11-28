@@ -38,7 +38,7 @@ from arknights_video_pipeline.core.exceptions import (
     VideoValidationError,
 )
 from arknights_video_pipeline.core.logger import setup_logger
-from arknights_video_pipeline.core.step_defs import STEPS
+from arknights_video_pipeline.core.step_defs import OUTPUT_LABELS, STEPS
 from arknights_video_pipeline.core.types import PipelineReport, StepResult, StepStatus
 from arknights_video_pipeline.core.utils import (
     PROJECT_ROOT,
@@ -86,6 +86,15 @@ _NON_RETRYABLE_EXCEPTIONS: tuple[type[BaseException], ...] = (
     AttributeError,
 )
 
+# OSError 的子类中属于"确定性失败"的部分：文件不存在/权限不足/路径类型
+# 错误，重试只会浪费时间（一次重试即等待指数退避 + 整次识别）
+_NON_RETRYABLE_OS_ERRORS: tuple[type[BaseException], ...] = (
+    FileNotFoundError,
+    PermissionError,
+    IsADirectoryError,
+    NotADirectoryError,
+)
+
 
 def _is_retryable_error(exc: BaseException) -> bool:
     """判定识别异常是否值得重试（重试循环唯一判定入口）
@@ -93,12 +102,15 @@ def _is_retryable_error(exc: BaseException) -> bool:
     规则（先命中先生效）：
     1. CopilotBackendError 以后端显式声明的 retryable 属性为准；
     2. 命中不可重试清单（确定性错误）→ False；
-    3. 命中可重试清单（超时/运行时/IO 瞬时错误）→ True；
-    4. 其余未知类型保守视为不可重试，避免为未知语义付出整次识别成本。
+    3. OSError 中的确定性子类（文件缺失/权限）→ False；
+    4. 命中可重试清单（超时/运行时/IO 瞬时错误）→ True；
+    5. 其余未知类型保守视为不可重试，避免为未知语义付出整次识别成本。
     """
     if isinstance(exc, CopilotBackendError):
         return exc.retryable
     if isinstance(exc, _NON_RETRYABLE_EXCEPTIONS):
+        return False
+    if isinstance(exc, _NON_RETRYABLE_OS_ERRORS):
         return False
     return isinstance(exc, _RETRYABLE_EXCEPTIONS)
 
@@ -542,14 +554,9 @@ class Pipeline:
         "style2": "arknights_video_pipeline.core.video_compose_style2",
     }
 
-    # 输出文件键名到中文标签的映射（用于报告生成）
-    _OUTPUT_LABEL_MAP: dict[str, str] = {
-        "copilot_json": "Copilot JSON",
-        "formation_text": "编队文本",
-        "actions_text": "操作文本",
-        "track_result": "跟踪结果",
-        "output_video": "输出视频",
-    }
+    # 输出文件键名到中文标签的映射（用于报告生成）。
+    # 实际定义收敛在 step_defs（单一事实源），此处保留别名避免外部引用断裂。
+    _OUTPUT_LABEL_MAP: dict[str, str] = OUTPUT_LABELS
 
     def step_video_compose(self) -> StepResult:
         """使用编队文本、操作文本和时间戳执行视频合成"""
@@ -695,6 +702,7 @@ class Pipeline:
                     name=step_key,
                     description=self.SKIPPED_DESCRIPTION,
                     status=StepStatus.SKIPPED,
+                    skipped_by_user=True,
                 )
                 self.report.steps.append(skipped)
                 self.logger.info(f"步骤 {step_num}: 已跳过 (--skip-step {step_key})")
@@ -765,6 +773,14 @@ class Pipeline:
                     )
             except PipelineStepError as exc:
                 self.logger.error(f"步骤{step_num}失败: {exc}")
+                # 步骤层把各种异常统一包装为 PipelineStepError，原始类型只
+                # 保留在 cause 里；报告需要它才能区分超时/配置错/数据错
+                if self.report.steps:
+                    last = self.report.steps[-1]
+                    last.metadata.setdefault(
+                        "error_type",
+                        type(exc.cause).__name__ if exc.cause else type(exc).__name__,
+                    )
                 # 步骤失败回调
                 if self._on_step_finish is not None:
                     self._on_step_finish(step_key, False, 0.0, [str(exc)])
@@ -772,10 +788,10 @@ class Pipeline:
                 return False
 
         self._generate_report(run_start_time)
-        # 若有步骤被取消/跳过（非用户显式 --skip-step），视为非完全成功
+        # 若有步骤被取消/跳过（非用户显式 --skip-step），视为非完全成功。
+        # 用显式标记而非 description 文案判断，避免改文案就改语义。
         return not any(
-            s.status == StepStatus.SKIPPED
-            and s.description != self.SKIPPED_DESCRIPTION
+            s.status == StepStatus.SKIPPED and not s.skipped_by_user
             for s in self.report.steps
         )
 
