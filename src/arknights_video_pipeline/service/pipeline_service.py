@@ -23,7 +23,7 @@ import threading
 import time
 from typing import Any
 
-from PyQt6.QtCore import QObject, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, pyqtSignal
 
 from arknights_video_pipeline.core.exceptions import VideoValidationError, ImageValidationError
 from arknights_video_pipeline.core.utils import (
@@ -282,17 +282,28 @@ class PipelineService(QObject):
         """
         deadline = time.monotonic() + timeout_ms / 1000.0
         for idx, worker in list(self._workers.items()):
-            if worker.isRunning():
+            stopped = not worker.isRunning()
+            if not stopped:
                 self.log_emitted.emit(
                     "WARNING",
                     f"工作线程 {idx} 在超时后仍未退出，强制终止",
                 )
                 worker.terminate()
                 remaining_ms = max(1, min(timeout_ms, round((deadline - time.monotonic()) * 1000)))
-                worker.wait(remaining_ms)
+                # wait 返回 True 才代表线程确实已结束
+                stopped = bool(worker.wait(remaining_ms))
             self._workers.pop(idx, None)
-            # terminate 后线程已停止（或 wait 超时后即将被销毁），安全清理
-            worker.deleteLater()
+            if stopped:
+                worker.deleteLater()
+            else:
+                # 线程仍在运行：此时 deleteLater 会销毁运行中的 QThread
+                # （Qt 明确警告可致崩溃）。改为挂到 finished 上延迟销毁，
+                # 并把引用留到下一轮清理。
+                self.log_emitted.emit(
+                    "WARNING",
+                    f"工作线程 {idx} 未能终止，将在其自行结束后回收",
+                )
+                worker.finished.connect(worker.deleteLater)
 
     # ── 内部：worker 调度 ─────────────────────────────────
 
@@ -358,21 +369,31 @@ class PipelineService(QObject):
                 f"[{idx + 1}/{len(self._queue)}] 开始处理: {video_path}",
             )
 
-            # 连接 worker 信号到带文件索引的服务信号
+            # 连接 worker 信号到带文件索引的服务信号。
+            # 全部显式 QueuedConnection：lambda 没有接收者 QObject，PyQt 无法
+            # 据此判定线程归属；若退化为 Direct，_on_worker_finished 会在
+            # worker 线程里修改 _workers/_contributions 并启动新 QThread，
+            # 直接击穿本模块"状态变更只在主线程"的设计前提。
             worker.step_started.connect(
-                lambda step_key, step_desc, i=idx: self._on_step_started(i, step_key, step_desc)
+                lambda step_key, step_desc, i=idx: self._on_step_started(i, step_key, step_desc),
+                Qt.ConnectionType.QueuedConnection,
             )
             worker.step_finished.connect(
                 lambda step_key, success, elapsed, warnings, i=idx:
-                    self.step_finished.emit(i, step_key, success, elapsed, warnings)
+                    self.step_finished.emit(i, step_key, success, elapsed, warnings),
+                Qt.ConnectionType.QueuedConnection,
             )
             worker.progress_updated.connect(
-                lambda percent, msg, i=idx: self._on_file_progress(i, percent, msg)
+                lambda percent, msg, i=idx: self._on_file_progress(i, percent, msg),
+                Qt.ConnectionType.QueuedConnection,
             )
-            worker.log_emitted.connect(self.log_emitted)
+            worker.log_emitted.connect(
+                self.log_emitted, Qt.ConnectionType.QueuedConnection
+            )
             worker.pipeline_finished.connect(
                 lambda success, report, cancelled, i=idx:
-                    self._on_worker_finished(i, success, report, cancelled)
+                    self._on_worker_finished(i, success, report, cancelled),
+                Qt.ConnectionType.QueuedConnection,
             )
             worker.start()
 
