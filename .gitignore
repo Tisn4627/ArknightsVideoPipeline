@@ -60,6 +60,7 @@ venv.bak/
 # IDE / Editor files
 # ================================
 .trae/
+.codebuddy/
 .vscode/
 .idea/
 *.swp
@@ -191,11 +192,9 @@ desktop.ini
 # ================================
 # Project specific outputs / temp files
 # ================================
-material-design-icons-master
 MAA-*/
 output/
-bg.png
-video.mp4
+
 
 # ================================
 # build_exe packaging artifacts
@@ -222,11 +221,6 @@ ArknightsVideoPipeline-*/
 # FFmpeg release files
 # ================================
 resource/ffmpeg/
-
-# ================================
-# Agent instruction files
-# ================================
-AGENTS.md
 
 
 
