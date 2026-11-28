@@ -8,8 +8,11 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import logging
+import os
+import threading
 from pathlib import Path
 from typing import Optional, List, Tuple
 
@@ -20,7 +23,7 @@ from arknights_video_recognition.vision.image_io import imread_unicode
 from arknights_video_recognition.config.settings import (
     SUPPORT_EMPTY_THRESHOLD, START_BUTTON_STABLE_FRAMES,
     SUPPORT_DETECT_MAX_SEC, DATA_DIR, SUPPORT_SLOT_ROI,
-    START_BUTTON_FORMATION_ROI,
+    START_BUTTON_FORMATION_ROI, RESOURCE_DIR,
 )
 from arknights_video_recognition.formation.analyzer import FormationOper
 from arknights_video_recognition.formation.avatar_loader import load_resource_avatar
@@ -33,6 +36,98 @@ _NOT_FORMATION_PAGE_SCORE = 0.3
 _LOWED_RATIO = 0.75
 # RANSAC 重投影误差阈值（像素）
 _RANSAC_REPROJ_THRESH = 5.0
+
+
+# --- 头像库 SIFT 描述子磁盘缓存 --------------------------------------------
+# 目录放在资源目录同级（源码运行时即 <repo>/cache/sift_lib，已在 .gitignore
+# 中；打包后随 resource/ 一起位于 exe 旁边）。
+# 用 npz 而非 pickle：缓存文件可被外部写入，pickle 反序列化等于执行任意代码。
+_SIFT_CACHE_DIR = RESOURCE_DIR.parent / "cache" / "sift_lib"
+_SIFT_CACHE_VERSION = b"sift-v1"
+
+
+def _sift_fingerprint(avatar_files: List[str], avatar_dir: Path) -> str:
+    """缓存指纹：OpenCV 版本 + 算法版本 + 头像文件名/大小
+
+    任一变化都让旧缓存失效——否则"缓存过期但仍被当成有效"会让特征匹配
+    整体错位，且不会有任何报错。
+    """
+    digest = hashlib.sha256()
+    digest.update(_SIFT_CACHE_VERSION)
+    digest.update(cv2.__version__.encode("utf-8"))
+    for fn in avatar_files:
+        try:
+            size = (avatar_dir / fn).stat().st_size
+        except OSError:
+            size = -1
+        digest.update(f"{fn}:{size}".encode("utf-8"))
+    return digest.hexdigest()[:16]
+
+
+def _kp_to_array(kps) -> np.ndarray:
+    """cv2.KeyPoint 列表 → (N, 7) 数组（KeyPoint 不可直接序列化）"""
+    return np.array(
+        [
+            [k.pt[0], k.pt[1], k.size, k.angle, k.response, k.octave, k.class_id]
+            for k in kps
+        ],
+        dtype=np.float32,
+    )
+
+
+def _array_to_kp(rows: np.ndarray) -> list:
+    """(N, 7) 数组 → cv2.KeyPoint 列表"""
+    return [
+        cv2.KeyPoint(
+            x=float(r[0]), y=float(r[1]), size=float(r[2]), angle=float(r[3]),
+            response=float(r[4]), octave=int(r[5]), class_id=int(r[6]),
+        )
+        for r in rows
+    ]
+
+
+def _load_sift_cache(fingerprint: str):
+    """读取缓存；文件缺失/损坏/结构不符时返回 None 并清理坏文件"""
+    path = _SIFT_CACHE_DIR / f"lib_{fingerprint}.npz"
+    if not path.is_file():
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            count = int(data["count"][0])
+            built: List[Tuple[str, list, np.ndarray]] = []
+            for i in range(count):
+                name = str(data[f"{i}_name"][0])
+                built.append((name, _array_to_kp(data[f"{i}_kp"]), data[f"{i}_des"]))
+        return built
+    except (OSError, KeyError, ValueError, EOFError) as exc:
+        logger.warning("助战头像库缓存读取失败，将重建: %s - %s", path, exc)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None
+
+
+def _save_sift_cache(fingerprint: str, built: List[Tuple[str, list, np.ndarray]]) -> None:
+    """原子写入缓存（临时文件 + os.replace，避免半截文件被当成有效）"""
+    if not built:
+        return
+    try:
+        _SIFT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = _SIFT_CACHE_DIR / f"lib_{fingerprint}.npz"
+        payload = {"count": np.array([len(built)], dtype=np.int32)}
+        for i, (name, kps, des) in enumerate(built):
+            payload[f"{i}_name"] = np.array([name])
+            payload[f"{i}_kp"] = _kp_to_array(kps)
+            payload[f"{i}_des"] = np.asarray(des, dtype=np.float32)
+        # 临时文件必须以 .npz 结尾：np.savez_compressed 对无扩展名路径会
+        # 自动追加 .npz，导致随后的 os.replace 找不到文件
+        tmp = path.with_name(f"{path.stem}.tmp{os.getpid()}.npz")
+        np.savez_compressed(tmp, **payload)
+        os.replace(tmp, path)
+        logger.debug("助战头像库描述子缓存已写入: %s", path)
+    except (OSError, ValueError) as exc:
+        logger.debug("助战头像库缓存写入失败（不影响识别）: %s", exc)
 
 
 class SupportOperatorRecognizer:
@@ -82,7 +177,44 @@ class SupportOperatorRecognizer:
         self._flann = cv2.FlannBasedMatcher(
             dict(algorithm=1, trees=5), dict(checks=50)  # FLANN_INDEX_KDTREE
         )
-        self._lib_sift: List[Tuple[str, list, np.ndarray]] = []
+        # 头像库描述子改为首次使用时构建（见 _ensure_lib_sift）：
+        # 整库数百张 BGRA 的 SIFT 提取是秒级~十秒级开销，而不使用助战识别
+        # 的视频完全不需要它——旧实现在构造期无条件付出这笔成本
+        self._lib_sift: Optional[List[Tuple[str, list, np.ndarray]]] = None
+        self._lib_lock = threading.Lock()
+
+    # --- 头像库描述子（懒加载 + 磁盘缓存） -------------------------------
+
+    def _ensure_lib_sift(self) -> List[Tuple[str, list, np.ndarray]]:
+        """构建（或读取缓存）头像库 SIFT 描述子，首次调用时执行
+
+        缓存键由 OpenCV 版本 + SIFT 参数 + 头像文件名/大小共同决定：
+        任一变化都会让旧缓存整体失效并重建，避免"缓存过期但被当成有效"
+        导致匹配结果全错却毫无提示。
+        """
+        if self._lib_sift is not None:
+            return self._lib_sift
+        with self._lib_lock:
+            if self._lib_sift is not None:
+                return self._lib_sift
+            fingerprint = _sift_fingerprint(self._avatar_files, self.avatar_dir)
+            cached = _load_sift_cache(fingerprint)
+            if cached is not None:
+                logger.info(
+                    "助战头像库描述子命中缓存（%d 项，指纹 %s）",
+                    len(cached), fingerprint,
+                )
+                self._lib_sift = cached
+                return cached
+
+            built = self._build_lib_sift()
+            self._lib_sift = built
+            _save_sift_cache(fingerprint, built)
+            return built
+
+    def _build_lib_sift(self) -> List[Tuple[str, list, np.ndarray]]:
+        """逐张读取头像并提取 SIFT 描述子"""
+        built: List[Tuple[str, list, np.ndarray]] = []
         load_failed = 0
         for fn in self._avatar_files:
             # imread_unicode：头像库路径通常在 resource/avatar 下，仓库路径
@@ -104,7 +236,9 @@ class SupportOperatorRecognizer:
             kp, des = self._sift.detectAndCompute(g, None)
             if des is None or len(kp) < 2:
                 continue
-            self._lib_sift.append((fn, kp, des))
+            built.append((fn, kp, des))
+        logger.info("助战头像库描述子构建完成: %d/%d 项", len(built), len(self._avatar_files))
+        return built
 
     def detect_start_button(self, frame) -> bool:
         """检测编队页面是否可见（通过开始按钮文字 OCR）。
@@ -281,7 +415,7 @@ class SupportOperatorRecognizer:
 
         best_inliers = 0
         best_filename: Optional[str] = None
-        for filename, lib_kp, lib_des in self._lib_sift:
+        for filename, lib_kp, lib_des in self._ensure_lib_sift():
             matches = self._flann.knnMatch(des, lib_des, k=2)
             good = []
             for pair in matches:

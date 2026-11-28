@@ -244,7 +244,14 @@ class DeploymentAnalyzer:
 
         scores = res[locs]
         order = np.argsort(-scores)
-        pts = [(int(locs[1][i]) + x0, int(locs[0][i]) + y0) for i in order]
+        # 只保留分数最高的前 64 个候选再做 NMS：过渡帧（技能动画/闪白）可能
+        # 产生数百个过阈值点，而后面的 NMS 是纯 Python 的 O(n^2) 两两距离比较。
+        # 部署栏最多 12 个槽位，64 有 5 倍余量，不影响召回。
+        max_candidates = 64
+        pts = [
+            (int(locs[1][i]) + x0, int(locs[0][i]) + y0)
+            for i in order[:max_candidates]
+        ]
 
         kept: List[Tuple[int, int]] = []
         for px, py in pts:

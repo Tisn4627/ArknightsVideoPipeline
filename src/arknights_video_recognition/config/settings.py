@@ -21,13 +21,42 @@ from pathlib import Path
 
 # --- Project / resource root ----------------------------------------------
 
-# settings.py lives at:
-#   <root>/src/arknights_video_recognition/config/settings.py
-# so parents[3] is the project root.
-_PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
-_ENV_RESOURCE_DIR = os.environ.get("AVR_RESOURCE_DIR")
-RESOURCE_DIR = Path(_ENV_RESOURCE_DIR).resolve() if _ENV_RESOURCE_DIR else _PROJECT_ROOT / "resource"
+def _detect_resource_dir() -> Path:
+    """按优先级定位识别资源目录
+
+    1. 环境变量 ``AVR_RESOURCE_DIR``（打包/嵌入运行时的唯一可靠入口）；
+    2. 从本文件向上逐级探测含 ``resource/config/roi.json`` 的目录
+       （源码仓库布局）；
+    3. 向上逐级探测"存在 resource 目录但哨兵文件缺失"的布局，
+       让 :func:`check_resource` 能给出具体缺什么的提示；
+    4. 当前工作目录下的 ``resource/``（兜底）。
+
+    旧实现固定取 ``parents[3]``，只在"<repo>/src/<pkg>/config/"这一种布局下
+    成立：PyInstaller 单文件、zipapp 或任何目录层级调整都会指错，而错误
+    表现为"资源缺失"，很难定位到路径推导本身。
+    """
+    env_value = os.environ.get("AVR_RESOURCE_DIR", "").strip()
+    if env_value:
+        return Path(env_value).resolve()
+
+    here = Path(__file__).resolve()
+    sentinel = Path("config") / "roi.json"
+    for parent in here.parents:
+        candidate = parent / "resource"
+        if (candidate / sentinel).is_file():
+            return candidate
+    for parent in here.parents:
+        candidate = parent / "resource"
+        if candidate.is_dir():
+            return candidate
+    return Path.cwd() / "resource"
+
+
+RESOURCE_DIR = _detect_resource_dir()
+
+# 兼容保留：部分脚本可能引用，语义为"资源目录的上一级"
+_PROJECT_ROOT = RESOURCE_DIR.parent
 
 # --- Common path constants -------------------------------------------------
 
@@ -137,6 +166,9 @@ def check_resource():
     expected = [
         TILE_DIR / "levels.json",
         DATA_DIR / "battle_data.json",
+        # roi.json 是所有 ROI 查询的前置数据：缺失时各识别器只会在运行期
+        # 抛裸 FileNotFoundError，定位成本远高于启动即失败
+        CONFIG_DIR / "roi.json",
     ]
     expected.extend(ONNX_DIR / name for name in _REQUIRED_ONNX_MODELS)
 
@@ -149,8 +181,13 @@ def check_resource():
         raise ResourceMissingError(
             "Required resource file(s) missing under "
             f"{RESOURCE_DIR}:\n  - {detail}\n"
-            "Run script/update_resources.py to fetch/copy the needed "
-            "resources from the upstream Maa / Arknights-Tile-Pos repositories."
+            "排查建议：\n"
+            "  1) 源码运行：确认仓库根目录下存在 resource/（应含 "
+            "tile/、onnx/、data/、config/、template/、avatar/）；\n"
+            "  2) 目录布局不同：设置环境变量 AVR_RESOURCE_DIR 指向 resource/ "
+            "的绝对路径后重试；\n"
+            "  3) 资源确实缺失：运行 script/update_resources.py 从上游 "
+            "Maa / Arknights-Tile-Pos 同步（ONNX 与模板需手动复制）。"
         )
 
     # --- 助战干员识别所需资源校验 ---
