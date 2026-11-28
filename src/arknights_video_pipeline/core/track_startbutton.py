@@ -3,11 +3,13 @@
 性能优化：灰度匹配、预缩放模板缓存、ROI区域搜索、早停机制、并行匹配、tqdm进度条
 """
 
+import atexit
 import json
 import logging
 import os
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -251,9 +253,18 @@ def downscale_video(video_path, target_height=720):
     orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap.release()
 
-    # 分辨率未超过目标高度，无需缩放
-    if orig_h < target_height:
-        logger.info(f"视频分辨率 {orig_w}x{orig_h} 低于 {target_height}p，保持原始分辨率")
+    # 元数据缺失时 OpenCV 可能返回 0，继续算 scale_ratio 会得到除零/异常尺寸
+    if orig_w <= 0 or orig_h <= 0:
+        logger.warning(
+            f"无法读取视频分辨率 ({orig_w}x{orig_h})，跳过错分辨率"
+        )
+        return video_path, 1.0, False
+
+    # 分辨率未超过目标高度，无需缩放。
+    # 注意用 <=：等于目标高度时再转码是 720→720 的无效重编码，
+    # 既浪费整片转码时间又引入一代画质损失。
+    if orig_h <= target_height:
+        logger.info(f"视频分辨率 {orig_w}x{orig_h} 不高于 {target_height}p，保持原始分辨率")
         return video_path, 1.0, False
 
     # 计算目标宽度，保持宽高比
@@ -268,8 +279,11 @@ def downscale_video(video_path, target_height=720):
     # 先确保 ffmpeg 在 PATH 中（自定义 ffmpeg 目录或系统 PATH），
     # 使本步骤在跳过前置步骤（copilot/track 之前的校验）时也可独立工作
     ensure_ffmpeg_in_path()
-    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".mp4", prefix="track_downscaled_")
+    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".mp4", prefix="avp_track_")
     os.close(tmp_fd)
+    # 登记到 atexit：正常路径由 track_element 的 finally 清理，
+    # 进程被强杀时靠这里兜底
+    _register_temp_file(tmp_path)
 
     cmd = [
         "ffmpeg", "-y",
@@ -313,6 +327,30 @@ def downscale_video(video_path, target_height=720):
     return tmp_path, scale_ratio, True
 
 
+# 临时降分辨率文件登记表：进程被强杀（GUI 的 terminate / 任务管理器）
+# 时 finally 不会执行，靠 atexit 兜底删除，避免 %TEMP% 长期堆积整段视频
+_ATEXIT_TEMP_FILES: set[str] = set()
+_ATEXIT_LOCK = threading.Lock()
+
+
+def _register_temp_file(path: str) -> None:
+    """登记临时文件并在解释器退出时尝试删除（幂等）"""
+    with _ATEXIT_LOCK:
+        if path in _ATEXIT_TEMP_FILES:
+            return
+        _ATEXIT_TEMP_FILES.add(path)
+    atexit.register(_remove_temp_file, path)
+
+
+def _remove_temp_file(path: str) -> None:
+    with _ATEXIT_LOCK:
+        _ATEXIT_TEMP_FILES.discard(path)
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def track_element(config):
     """主跟踪函数（优化版）"""
     video_path = config.get("video_source", "test.mp4")
@@ -320,26 +358,33 @@ def track_element(config):
     auto_downscale = config.get("auto_downscale", True)
     downscale_target = config.get("downscale_target_height", 720)
 
+    # 先解析识别模式：battlestart 只用相对 ROI（与分辨率无关），
+    # 不需要模板尺度，因此不触发全片转码——这一步原本会对 30 分钟视频
+    # 做一次 libx264 crf18 的完整重编码，纯属浪费
+    track_mode = _resolve_track_mode(config)
+
     # 将相对路径解析为基于项目根目录的绝对路径
     if not os.path.isabs(video_path):
         video_path = os.path.join(PROJECT_ROOT, video_path)
 
-    # 自动降分辨率
+    # 自动降分辨率（仅 startbutton 模式需要模板尺度对齐）
     downscaled_path = video_path
     video_scale_ratio = 1.0
     was_downscaled = False
-    if auto_downscale:
+    if auto_downscale and track_mode != TRACK_MODE_BATTLESTART:
         downscaled_path, video_scale_ratio, was_downscaled = downscale_video(video_path, downscale_target)
 
     try:
         return _track_element_inner(
-            config, video_path, downscaled_path, video_scale_ratio, was_downscaled
+            config, video_path, downscaled_path, video_scale_ratio, was_downscaled,
+            track_mode=track_mode,
         )
     finally:
         # 确保临时降分辨率视频被清理
         if was_downscaled and downscaled_path != video_path and os.path.exists(downscaled_path):
             try:
                 os.remove(downscaled_path)
+                _ATEXIT_TEMP_FILES.discard(downscaled_path)
                 logger.info("已清理临时降分辨率视频文件")
             except OSError as e:
                 logger.warning(f"清理临时文件失败: {e}")
@@ -398,12 +443,13 @@ def _prepare_detection_window(
         detection_end_frame = total_frames
         logger.info("检测时间限制: 未设置，检测完整视频")
 
-    # 验证检测帧率
+    # 验证检测帧率。这里上抛而不是返回 None：原实现返回 None 后，上层只能
+    # 报出泛化的"开始按钮识别失败"，用户无法得知是"检测帧率超过视频帧率"
+    # 这类配置问题
     try:
         validate_detection_fps(detection_fps, fps)
     except ValueError as e:
-        logger.error(f"配置错误: {e}")
-        return None
+        raise ValueError(f"检测帧率配置错误: {e}") from e
 
     # 根据检测帧率计算采样间隔
     sample_interval = max(1, round(fps / detection_fps))
@@ -503,9 +549,15 @@ def _build_startbutton_result(
     }
 
 
-def _track_element_inner(config, video_path, downscaled_path, video_scale_ratio, was_downscaled):
-    """track_element 的内部实现，临时文件由外层 try/finally 保证清理"""
-    track_mode = _resolve_track_mode(config)
+def _track_element_inner(config, video_path, downscaled_path, video_scale_ratio, was_downscaled,
+                         track_mode=None):
+    """track_element 的内部实现，临时文件由外层 try/finally 保证清理
+
+    track_mode 由外层解析后传入（外层已据它决定是否降分辨率）；
+    独立调用时传 None 则自行解析，保持向后兼容。
+    """
+    if track_mode is None:
+        track_mode = _resolve_track_mode(config)
     bs_cfg = _battle_start_config(config)
     resource_dir = config.get("resource_dir", "resource/StartButton")
     detection_fps = config.get("detection_fps", 2)

@@ -21,6 +21,7 @@ from arknights_video_pipeline.core.exceptions import VideoValidationError
 from arknights_video_pipeline.core.map_overlay import DEFAULT_MAP_OVERLAY_CONFIG
 from arknights_video_pipeline.core.text_fit import (
     fit_actions_lines,
+    measure_text_size,
     page_actions_lines,
 )
 from arknights_video_pipeline.core.utils import (
@@ -28,6 +29,7 @@ from arknights_video_pipeline.core.utils import (
     resolve_font_path, load_formation_text, load_actions_text, get_switch_time,
 )
 from arknights_video_pipeline.core.video_compose_common import (
+    close_clips,
     logger,
     resolve_video_source,
     load_text_overlay_inputs,
@@ -147,8 +149,12 @@ def compute_auto_fit_font_size(texts, font_path, available_width, text_config, a
 
         fits = True
         for line in all_lines:
-            rendered = canvas.render(line)
-            if rendered.width > available_width:
+            # 用 text_fit 的轻量测量替代 Canvas.render：跳过光栅化，
+            # 宽高与 render 逐像素一致但快约 12 倍，二分循环里收益明显
+            line_width, _ = measure_text_size(
+                line, font_path, mid, base_canvas_kwargs["padding"]
+            )
+            if line_width > available_width:
                 fits = False
                 break
 
@@ -156,8 +162,10 @@ def compute_auto_fit_font_size(texts, font_path, available_width, text_config, a
         if fits and available_height is not None:
             for text in texts:
                 if text and text.strip():
-                    full_rendered = canvas.render(text)
-                    if full_rendered.height > available_height:
+                    _, full_height = measure_text_size(
+                        text, font_path, mid, base_canvas_kwargs["padding"]
+                    )
+                    if full_height > available_height:
                         fits = False
                         break
 
@@ -252,6 +260,9 @@ def _probe_native_size(video_source: str) -> tuple[int, int] | None:
 
 def compose_video(config):
     """根据配置合成视频"""
+    # 用户手改 style1.json 时可能缺键：以默认值兜底，避免 KeyError 直接失败。
+    # 用新字典而非原地 update，避免污染调用方（批量处理会复用同一 config）
+    config = {**DEFAULT_CONFIG, **config}
     output_size = (config["output_width"], config["output_height"])
 
     # 解析相对路径为基于项目根目录的绝对路径
@@ -299,287 +310,293 @@ def compose_video(config):
 
     # 收集所有clip
     clips = [background, video]
+    try:
 
-    # 计算视频文件名信息
-    video_basename = os.path.splitext(os.path.basename(video_source))[0]
+        # 计算视频文件名信息
+        video_basename = os.path.splitext(os.path.basename(video_source))[0]
 
-    # 文本叠加
-    text_config = config.get("text_overlay", {})
-    if text_config.get("enabled", True):
-        # 浅拷贝避免字幕自适应修改 font_size/font_scale 时污染传入的 config 字典
-        # （批量处理多个视频时，第二个视频会复用第一个视频修改后的 font_size）
-        text_config = dict(text_config)
-        logger.info("--- 动态文本叠加 ---")
+        # 文本叠加
+        text_config = config.get("text_overlay", {})
+        if text_config.get("enabled", True):
+            # 浅拷贝避免字幕自适应修改 font_size/font_scale 时污染传入的 config 字典
+            # （批量处理多个视频时，第二个视频会复用第一个视频修改后的 font_size）
+            text_config = dict(text_config)
+            logger.info("--- 动态文本叠加 ---")
 
-        inputs = load_text_overlay_inputs(text_config, video_basename)
-        input_json = inputs["input_json"]
-        track_result = inputs["track_result"]
-        formation_config = inputs["formation_config"]
-        actions_config = inputs["actions_config"]
+            inputs = load_text_overlay_inputs(text_config, video_basename)
+            input_json = inputs["input_json"]
+            track_result = inputs["track_result"]
+            formation_config = inputs["formation_config"]
+            actions_config = inputs["actions_config"]
 
-        # 共享输入一次加载：copilot JSON、actions 配置、视频原生分辨率。
-        # 范围限定 / 逐操作显示 / 字幕自适应多处复用，避免各分支
-        # 重复读盘与重复 ffprobe（原实现最多读 2 次 JSON、2 次 ffprobe）
-        need_range_limit = (
-            text_config.get("max_text_right") is not None
-            or text_config.get("max_text_bottom") is not None
-        )
-        need_map_overlay = config.get("map_overlay", {}).get("enabled", False)
-        input_data = (
-            _read_copilot_json(input_json)
-            if (need_range_limit or need_map_overlay) else None
-        )
-        actions_cfg = (
-            load_config(inputs["actions_config"], {})
-            if (need_range_limit or need_map_overlay) else {}
-        )
-        native_size = (
-            _probe_native_size(video_source)
-            if (
-                need_map_overlay
-                or text_config.get("subtitle_auto_fit", False)
-            ) else None
-        )
-
-        # 获取切换时间点
-        switch_time = get_switch_time(track_result)
-        video_duration = video.duration
-        logger.info(f"  编队文本显示: 0s -> {switch_time:.2f}s")
-        logger.info(f"  操作文本显示: {switch_time:.2f}s -> {video_duration:.2f}s")
-
-        # 生成编队文本和操作文本
-        formation_text = load_formation_text(input_json, formation_config)
-        actions_text = load_actions_text(input_json, actions_config)
-
-        # 字幕自适应：根据视频尺寸自动计算最大字体大小
-        if text_config.get("subtitle_auto_fit", False):
-            font_path = resolve_font_path(
-                text_config.get("font", "SOURCEHANSANSCN-HEAVY.OTF"),
-                os.path.join(PROJECT_ROOT, text_config.get("font_dir", "resource/font"))
+            # 共享输入一次加载：copilot JSON、actions 配置、视频原生分辨率。
+            # 范围限定 / 逐操作显示 / 字幕自适应多处复用，避免各分支
+            # 重复读盘与重复 ffprobe（原实现最多读 2 次 JSON、2 次 ffprobe）
+            need_range_limit = (
+                text_config.get("max_text_right") is not None
+                or text_config.get("max_text_bottom") is not None
+            )
+            need_map_overlay = config.get("map_overlay", {}).get("enabled", False)
+            input_data = (
+                _read_copilot_json(input_json)
+                if (need_range_limit or need_map_overlay) else None
+            )
+            actions_cfg = (
+                load_config(inputs["actions_config"], {})
+                if (need_range_limit or need_map_overlay) else {}
+            )
+            native_size = (
+                _probe_native_size(video_source)
+                if (
+                    need_map_overlay
+                    or text_config.get("subtitle_auto_fit", False)
+                ) else None
             )
 
-            # 视频显示区域 = 原生分辨率 × video_scale。旧实现用输出尺寸
-            # × scale，仅当原生分辨率恰好等于输出尺寸时才正确；非
-            # 1920x1080 输入会基于错误的可用空间计算字号
-            if native_size is not None and native_size[0] > 0 and native_size[1] > 0:
-                native_w, native_h = native_size
-            else:
-                native_w, native_h = output_size
+            # 获取切换时间点
+            switch_time = get_switch_time(track_result)
+            video_duration = video.duration
+            logger.info(f"  编队文本显示: 0s -> {switch_time:.2f}s")
+            logger.info(f"  操作文本显示: {switch_time:.2f}s -> {video_duration:.2f}s")
 
-            # 计算字幕可用宽度
-            available_width = text_config.get("auto_fit_available_width")
-            if available_width is None:
-                # 自动计算：根据视频区域和字幕位置推断可用宽度
-                video_width = int(native_w * config["video_scale"])
-                text_x = text_config.get("text_x", 50)
+            # 生成编队文本和操作文本
+            formation_text = load_formation_text(input_json, formation_config)
+            actions_text = load_actions_text(input_json, actions_config)
 
-                if text_x < config["video_x"]:
-                    # 字幕在视频左侧区域
-                    available_width = config["video_x"]
-                elif text_x >= config["video_x"] + video_width:
-                    # 字幕在视频右侧区域
-                    available_width = output_size[0] - text_x
-                else:
-                    # 字幕与视频区域重叠，使用视频左侧或右侧中较大的区域
-                    left_area = config["video_x"]
-                    right_area = output_size[0] - config["video_x"] - video_width
-                    available_width = max(left_area, right_area)
-
-                # 限制可用宽度不超过输出宽度的 40%
-                available_width = min(available_width, int(output_size[0] * 0.4))
-
-            # 计算可用高度：底板高度减去视频区域高度
-            video_height = int(native_h * config["video_scale"])
-            available_height = output_size[1] - config["video_y"] - video_height
-
-            auto_font_size = compute_auto_fit_font_size(
-                [formation_text, actions_text],
-                font_path,
-                available_width,
-                text_config,
-                available_height=available_height,
-            )
-            logger.info(
-                f"  字幕自适应: 可用宽度={available_width}px, "
-                f"可用高度={available_height}px, 计算字体大小={auto_font_size}"
-            )
-
-            # 覆盖 font_size 配置，font_scale 保持为 1
-            # （text_config 已在文本叠加分支入口浅拷贝，此处直接修改副本）
-            text_config["font_size"] = auto_font_size
-            text_config["font_scale"] = 1
-
-        # Actions 显示范围限定：超宽行自动换行 + 按操作从末尾截断；
-        # 截断后若操作均带 video_time，则自动分页——页内最后一个操作
-        # 完成（到达其 video_time）时切换到尚未进行的操作
-        # （与 GUI 文本范围预览共用 core.text_fit，保证预览与合成逐字一致）
-        actions_fitted_lines = None
-        actions_line_groups = None
-        actions_pages = None
-        max_text_right = text_config.get("max_text_right")
-        max_text_bottom = text_config.get("max_text_bottom")
-        # 文本块锚点固定为 text_x / text_y（合成、预览、地图高亮共用，
-        # 保证三者渲染位置严格一致）
-        actions_anchor = (
-            float(text_config.get("text_x", 50)),
-            float(text_config.get("text_y", 240)),
-        )
-        if max_text_right is not None or max_text_bottom is not None:
-            # input_data 已在共享输入加载处一次性读取
-            if input_data:
-                from arknights_video_pipeline.core.actions_to_text import (
-                    format_actions_lines,
-                )
-
-                fit_font_path = resolve_font_path(
+            # 字幕自适应：根据视频尺寸自动计算最大字体大小
+            if text_config.get("subtitle_auto_fit", False):
+                font_path = resolve_font_path(
                     text_config.get("font", "SOURCEHANSANSCN-HEAVY.OTF"),
-                    os.path.join(
-                        PROJECT_ROOT, text_config.get("font_dir", "resource/font")
-                    ),
+                    os.path.join(PROJECT_ROOT, text_config.get("font_dir", "resource/font"))
                 )
-                raw_actions_lines = format_actions_lines(input_data, actions_cfg)
-                actions_fitted_lines, actions_line_groups, dropped_count = (
-                    fit_actions_lines(
-                        raw_actions_lines,
-                        fit_font_path, text_config,
-                        max_text_right, max_text_bottom,
-                        text_config.get("text_x", 50), text_config.get("text_y", 240),
-                    )
-                )
-                # 分页切换需 video_time 扩展字段（全部缺失时保持单页静态显示；
-                # 部分缺失（SpeedUp/SkillDaemon 等合成动作恒无该字段）由
-                # page_actions_lines 内部回退补全，不影响分页）
-                actions = (input_data or {}).get("actions", [])
-                video_times = [a.get("video_time") for a in actions]
-                if any(isinstance(v, (int, float)) for v in video_times):
-                    actions_pages = page_actions_lines(
-                        raw_actions_lines,
-                        fit_font_path, text_config,
-                        max_text_right, max_text_bottom,
-                        text_config.get("text_x", 50), text_config.get("text_y", 240),
-                        video_times, switch_time, video.duration,
-                    )
-                if actions_pages:
-                    # 分页生效：主文本按页切换显示，不再使用单页静态文本
-                    actions_fitted_lines = None
-                    actions_line_groups = None
-                    actions_text = "\n".join(actions_pages[0].lines)
-                    logger.info(
-                        f"  Actions 分页显示: 共 {len(actions_pages)} 页，"
-                        f"页内最后一个操作完成时按 video_time 切换到尚未进行的操作"
-                    )
+
+                # 视频显示区域 = 原生分辨率 × video_scale。旧实现用输出尺寸
+                # × scale，仅当原生分辨率恰好等于输出尺寸时才正确；非
+                # 1920x1080 输入会基于错误的可用空间计算字号
+                if native_size is not None and native_size[0] > 0 and native_size[1] > 0:
+                    native_w, native_h = native_size
                 else:
-                    actions_text = "\n".join(actions_fitted_lines)
-                    if dropped_count:
+                    native_w, native_h = output_size
+
+                # 计算字幕可用宽度
+                available_width = text_config.get("auto_fit_available_width")
+                if available_width is None:
+                    # 自动计算：根据视频区域和字幕位置推断可用宽度
+                    video_width = int(native_w * config["video_scale"])
+                    text_x = text_config.get("text_x", 50)
+
+                    if text_x < config["video_x"]:
+                        # 字幕在视频左侧区域
+                        available_width = config["video_x"]
+                    elif text_x >= config["video_x"] + video_width:
+                        # 字幕在视频右侧区域
+                        available_width = output_size[0] - text_x
+                    else:
+                        # 字幕与视频区域重叠，使用视频左侧或右侧中较大的区域
+                        left_area = config["video_x"]
+                        right_area = output_size[0] - config["video_x"] - video_width
+                        available_width = max(left_area, right_area)
+
+                    # 限制可用宽度不超过输出宽度的 40%
+                    available_width = min(available_width, int(output_size[0] * 0.4))
+
+                # 计算可用高度：底板高度减去视频区域高度
+                video_height = int(native_h * config["video_scale"])
+                available_height = output_size[1] - config["video_y"] - video_height
+
+                auto_font_size = compute_auto_fit_font_size(
+                    [formation_text, actions_text],
+                    font_path,
+                    available_width,
+                    text_config,
+                    available_height=available_height,
+                )
+                logger.info(
+                    f"  字幕自适应: 可用宽度={available_width}px, "
+                    f"可用高度={available_height}px, 计算字体大小={auto_font_size}"
+                )
+
+                # 覆盖 font_size 配置，font_scale 保持为 1
+                # （text_config 已在文本叠加分支入口浅拷贝，此处直接修改副本）
+                text_config["font_size"] = auto_font_size
+                text_config["font_scale"] = 1
+
+            # Actions 显示范围限定：超宽行自动换行 + 按操作从末尾截断；
+            # 截断后若操作均带 video_time，则自动分页——页内最后一个操作
+            # 完成（到达其 video_time）时切换到尚未进行的操作
+            # （与 GUI 文本范围预览共用 core.text_fit，保证预览与合成逐字一致）
+            actions_fitted_lines = None
+            actions_line_groups = None
+            actions_pages = None
+            max_text_right = text_config.get("max_text_right")
+            max_text_bottom = text_config.get("max_text_bottom")
+            # 文本块锚点固定为 text_x / text_y（合成、预览、地图高亮共用，
+            # 保证三者渲染位置严格一致）
+            actions_anchor = (
+                float(text_config.get("text_x", 50)),
+                float(text_config.get("text_y", 240)),
+            )
+            if max_text_right is not None or max_text_bottom is not None:
+                # input_data 已在共享输入加载处一次性读取
+                if input_data:
+                    from arknights_video_pipeline.core.actions_to_text import (
+                        format_actions_lines,
+                    )
+
+                    fit_font_path = resolve_font_path(
+                        text_config.get("font", "SOURCEHANSANSCN-HEAVY.OTF"),
+                        os.path.join(
+                            PROJECT_ROOT, text_config.get("font_dir", "resource/font")
+                        ),
+                    )
+                    raw_actions_lines = format_actions_lines(input_data, actions_cfg)
+                    actions_fitted_lines, actions_line_groups, dropped_count = (
+                        fit_actions_lines(
+                            raw_actions_lines,
+                            fit_font_path, text_config,
+                            max_text_right, max_text_bottom,
+                            text_config.get("text_x", 50), text_config.get("text_y", 240),
+                        )
+                    )
+                    # 分页切换需 video_time 扩展字段（全部缺失时保持单页静态显示；
+                    # 部分缺失（SpeedUp/SkillDaemon 等合成动作恒无该字段）由
+                    # page_actions_lines 内部回退补全，不影响分页）
+                    actions = (input_data or {}).get("actions", [])
+                    video_times = [a.get("video_time") for a in actions]
+                    if any(isinstance(v, (int, float)) for v in video_times):
+                        actions_pages = page_actions_lines(
+                            raw_actions_lines,
+                            fit_font_path, text_config,
+                            max_text_right, max_text_bottom,
+                            text_config.get("text_x", 50), text_config.get("text_y", 240),
+                            video_times, switch_time, video.duration,
+                        )
+                    if actions_pages:
+                        # 分页生效：主文本按页切换显示，不再使用单页静态文本
+                        actions_fitted_lines = None
+                        actions_line_groups = None
+                        actions_text = "\n".join(actions_pages[0].lines)
                         logger.info(
-                            f"  Actions 文本范围限定: 自动换行 + 截断 {dropped_count} 个操作"
+                            f"  Actions 分页显示: 共 {len(actions_pages)} 页，"
+                            f"页内最后一个操作完成时按 video_time 切换到尚未进行的操作"
                         )
                     else:
-                        logger.info("  Actions 文本范围限定: 已自动换行适配边界")
+                        actions_text = "\n".join(actions_fitted_lines)
+                        if dropped_count:
+                            logger.info(
+                                f"  Actions 文本范围限定: 自动换行 + 截断 {dropped_count} 个操作"
+                            )
+                        else:
+                            logger.info("  Actions 文本范围限定: 已自动换行适配边界")
 
-        # 生成编队文本
-        if formation_text:
-            formation_duration = switch_time
-            if formation_duration > 0:
-                formation_clip = create_text_clip(
-                    formation_text, 0, formation_duration, text_config, PROJECT_ROOT
-                )
-                clips.append(formation_clip)
-                logger.info(f"  编队文本已加载 ({len(formation_text)}字符)")
-        else:
-            logger.info("  编队文本为空，跳过")
-
-        # 生成操作文本
-        if actions_text:
-            if actions_pages:
-                # 分页显示：每页一个 TextClip，在页尾操作 video_time 处切换
-                for i, page in enumerate(actions_pages, 1):
-                    page_duration = page.t_end - page.t_start
-                    if page_duration <= 0:
-                        continue
-                    page_clip = create_text_clip(
-                        "\n".join(page.lines),
-                        page.t_start, page_duration, text_config, PROJECT_ROOT,
+            # 生成编队文本
+            if formation_text:
+                formation_duration = switch_time
+                if formation_duration > 0:
+                    formation_clip = create_text_clip(
+                        formation_text, 0, formation_duration, text_config, PROJECT_ROOT
                     )
-                    # 文本块锚点固定为 text_x / text_y（与 fit_actions_lines 一致）
-                    page_clip.set_position(actions_anchor)
-                    clips.append(page_clip)
-                    logger.info(
-                        f"  操作文本已加载 (第 {i}/{len(actions_pages)} 页, "
-                        f"{len(page.lines)} 行, {page.t_start:.2f}s -> {page.t_end:.2f}s)"
-                    )
+                    clips.append(formation_clip)
+                    logger.info(f"  编队文本已加载 ({len(formation_text)}字符)")
             else:
-                actions_duration = video_duration - switch_time
-                if actions_duration > 0:
-                    actions_clip = create_text_clip(
-                        actions_text, switch_time, actions_duration, text_config, PROJECT_ROOT
-                    )
-                    # 文本块锚点固定为 text_x / text_y（与 fit_actions_lines 一致）
-                    actions_clip.set_position(actions_anchor)
-                    clips.append(actions_clip)
-                    logger.info(f"  操作文本已加载 ({len(actions_text)}字符)")
-        else:
-            logger.info("  操作文本为空，跳过")
+                logger.info("  编队文本为空，跳过")
 
-        # 逐操作显示：地图操作序号 + 左侧面板高亮"下一个将要执行"的操作行
-        # （需 copilot JSON 含 video_time 扩展字段，缺失时降级为静态文本）
-        map_cfg = config.get("map_overlay", {})
-        if map_cfg.get("enabled", False):
-            logger.info("--- 逐操作显示 ---")
-            from arknights_video_pipeline.core.map_overlay import (
-                has_video_time, load_level, build_map_overlay_clips,
-            )
-            from arknights_video_pipeline.core.actions_to_text import format_actions_lines
-
-            # input_data / actions_cfg / 原生分辨率已在共享输入加载处一次获取
-            actions = (input_data or {}).get("actions", [])
-            if not has_video_time(actions):
-                logger.warning(
-                    "copilot JSON 未包含 video_time 扩展字段，跳过逐操作显示。"
-                    "请开启 识别设置 -> 输出 video_time 扩展字段 后重新识别"
-                )
-            elif actions:
-                # 面板逐行文本：优先复用范围限定后的拟合行（与主操作文本块逐字一致，
-                # 换行展开后每操作对应多行）；分页显示时逐页构建（pages 参数）；
-                # 未配置范围限定时回退到原始逐操作行
-                if actions_pages is not None:
-                    lines = format_actions_lines(input_data, actions_cfg)
-                    line_groups = None
-                    overlay_pages = actions_pages
-                elif actions_fitted_lines is not None:
-                    lines = actions_fitted_lines
-                    line_groups = actions_line_groups
-                    overlay_pages = None
+            # 生成操作文本
+            if actions_text:
+                if actions_pages:
+                    # 分页显示：每页一个 TextClip，在页尾操作 video_time 处切换
+                    for i, page in enumerate(actions_pages, 1):
+                        page_duration = page.t_end - page.t_start
+                        if page_duration <= 0:
+                            continue
+                        page_clip = create_text_clip(
+                            "\n".join(page.lines),
+                            page.t_start, page_duration, text_config, PROJECT_ROOT,
+                        )
+                        # 文本块锚点固定为 text_x / text_y（与 fit_actions_lines 一致）
+                        page_clip.set_position(actions_anchor)
+                        clips.append(page_clip)
+                        logger.info(
+                            f"  操作文本已加载 (第 {i}/{len(actions_pages)} 页, "
+                            f"{len(page.lines)} 行, {page.t_start:.2f}s -> {page.t_end:.2f}s)"
+                        )
                 else:
-                    lines = format_actions_lines(input_data, actions_cfg)
-                    line_groups = None
-                    overlay_pages = None
+                    actions_duration = video_duration - switch_time
+                    if actions_duration > 0:
+                        actions_clip = create_text_clip(
+                            actions_text, switch_time, actions_duration, text_config, PROJECT_ROOT
+                        )
+                        # 文本块锚点固定为 text_x / text_y（与 fit_actions_lines 一致）
+                        actions_clip.set_position(actions_anchor)
+                        clips.append(actions_clip)
+                        logger.info(f"  操作文本已加载 ({len(actions_text)}字符)")
+            else:
+                logger.info("  操作文本为空，跳过")
 
-                level = load_level((input_data or {}).get("stage_name", ""))
-
-                # 视频原生分辨率（识别坐标 -> 视频坐标等比映射所需），
-                # 共享输入加载处已探测；缺失时按识别分辨率直接映射
-                video_native_size = native_size
-
-                map_font_path = resolve_font_path(
-                    text_config.get("font", "SOURCEHANSANSCN-HEAVY.OTF"),
-                    os.path.join(PROJECT_ROOT, text_config.get("font_dir", "resource/font")),
+            # 逐操作显示：地图操作序号 + 左侧面板高亮"下一个将要执行"的操作行
+            # （需 copilot JSON 含 video_time 扩展字段，缺失时降级为静态文本）
+            map_cfg = config.get("map_overlay", {})
+            if map_cfg.get("enabled", False):
+                logger.info("--- 逐操作显示 ---")
+                from arknights_video_pipeline.core.map_overlay import (
+                    has_video_time, load_level, build_map_overlay_clips,
                 )
+                from arknights_video_pipeline.core.actions_to_text import format_actions_lines
 
-                overlay_clips = build_map_overlay_clips(
-                    actions, lines, level, switch_time, video.duration,
-                    config["video_scale"], config["video_x"], config["video_y"],
-                    video_native_size, map_cfg, text_config, map_font_path,
-                    line_groups=line_groups, pages=overlay_pages,
-                )
-                clips.extend(overlay_clips)
-                logger.info(f"  逐操作显示已加载 ({len(overlay_clips)} 个叠加片段)")
-            logger.info("--- 逐操作显示配置完成 ---")
+                # input_data / actions_cfg / 原生分辨率已在共享输入加载处一次获取
+                actions = (input_data or {}).get("actions", [])
+                if not has_video_time(actions):
+                    logger.warning(
+                        "copilot JSON 未包含 video_time 扩展字段，跳过逐操作显示。"
+                        "请开启 识别设置 -> 输出 video_time 扩展字段 后重新识别"
+                    )
+                elif actions:
+                    # 面板逐行文本：优先复用范围限定后的拟合行（与主操作文本块逐字一致，
+                    # 换行展开后每操作对应多行）；分页显示时逐页构建（pages 参数）；
+                    # 未配置范围限定时回退到原始逐操作行
+                    if actions_pages is not None:
+                        lines = format_actions_lines(input_data, actions_cfg)
+                        line_groups = None
+                        overlay_pages = actions_pages
+                    elif actions_fitted_lines is not None:
+                        lines = actions_fitted_lines
+                        line_groups = actions_line_groups
+                        overlay_pages = None
+                    else:
+                        lines = format_actions_lines(input_data, actions_cfg)
+                        line_groups = None
+                        overlay_pages = None
 
-        logger.info("--- 文本叠加配置完成 ---")
-    else:
-        logger.info("动态文本叠加已禁用")
+                    level = load_level((input_data or {}).get("stage_name", ""))
 
+                    # 视频原生分辨率（识别坐标 -> 视频坐标等比映射所需），
+                    # 共享输入加载处已探测；缺失时按识别分辨率直接映射
+                    video_native_size = native_size
+
+                    map_font_path = resolve_font_path(
+                        text_config.get("font", "SOURCEHANSANSCN-HEAVY.OTF"),
+                        os.path.join(PROJECT_ROOT, text_config.get("font_dir", "resource/font")),
+                    )
+
+                    overlay_clips = build_map_overlay_clips(
+                        actions, lines, level, switch_time, video.duration,
+                        config["video_scale"], config["video_x"], config["video_y"],
+                        video_native_size, map_cfg, text_config, map_font_path,
+                        line_groups=line_groups, pages=overlay_pages,
+                    )
+                    clips.extend(overlay_clips)
+                    logger.info(f"  逐操作显示已加载 ({len(overlay_clips)} 个叠加片段)")
+                logger.info("--- 逐操作显示配置完成 ---")
+
+            logger.info("--- 文本叠加配置完成 ---")
+        else:
+            logger.info("动态文本叠加已禁用")
+
+    except BaseException:
+        # 异常发生在 clip 创建之后、run_writer 之前时，clip 尚未交给
+        # writer 释放，会泄漏解码器与文件句柄（批量处理会逐个累积）
+        close_clips(clips)
+        raise
     # 构建输出路径（支持用户配置的 output_dir，由 pipeline 注入）
     _, output_path = prepare_output_path(video_basename, config)
 

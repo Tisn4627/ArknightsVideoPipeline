@@ -13,12 +13,19 @@
 
 import logging
 import os
+import threading
 
 from movielite import VideoQuality
 
 from arknights_video_pipeline.core.utils import PROJECT_ROOT
 
 logger = logging.getLogger(__name__)
+
+# 输出文件命名临界区保护：并发 worker 同时探测同一路径时会选中同一个
+# 文件名，导致两个 VideoWriter 互写同一 mp4
+_OUTPUT_PATH_LOCK = threading.Lock()
+# 同名文件存在时最多尝试的序号（超过则回退为覆盖，避免无限探测）
+_MAX_OUTPUT_SUFFIX = 99
 
 # video_quality 可选值与 VideoQuality 枚举的映射
 QUALITY_MAP = {
@@ -117,7 +124,26 @@ def prepare_output_path(video_basename, config, project_root=PROJECT_ROOT):
     except OSError as e:
         raise RuntimeError(f"无法创建输出目录 {output_dir}: {e}") from e
 
-    output_path = os.path.join(output_dir, f"output_{video_basename}.mp4")
+    # 同名输出已存在时追加序号，避免重跑同一视频静默覆盖上次结果；
+    # 也避免并发 worker 处理同一视频时两个 VideoWriter 互写同一文件。
+    # 加锁只覆盖"探测 + 选择"这一步（创建文件是 VideoWriter 的事）。
+    with _OUTPUT_PATH_LOCK:
+        output_path = os.path.join(output_dir, f"output_{video_basename}.mp4")
+        if os.path.exists(output_path):
+            for suffix in range(1, _MAX_OUTPUT_SUFFIX + 1):
+                candidate = os.path.join(
+                    output_dir, f"output_{video_basename}_{suffix}.mp4"
+                )
+                if not os.path.exists(candidate):
+                    output_path = candidate
+                    logger.info(
+                        f"同名输出已存在，本次写入: {os.path.basename(output_path)}"
+                    )
+                    break
+            else:
+                logger.warning(
+                    f"已存在 {_MAX_OUTPUT_SUFFIX} 个同名输出，将覆盖: {output_path}"
+                )
     return output_dir, output_path
 
 
@@ -134,6 +160,19 @@ def parse_video_quality(quality_str):
     return QUALITY_MAP.get(quality_str, VideoQuality.MIDDLE)
 
 
+def close_clips(clips) -> None:
+    """逐个关闭 clip，异常只告警（用于异常路径与正常收尾）
+
+    关闭失败不应掩盖真正的失败原因（如 writer.write 的异常），
+    因此这里吞掉 close 异常，仅保留 warning 便于排查资源问题。
+    """
+    for clip in clips:
+        try:
+            clip.close()
+        except Exception as close_exc:  # noqa: BLE001
+            logger.warning(f"关闭 clip 资源失败: {close_exc}")
+
+
 def run_writer(writer, video_quality, *clips_to_close):
     """执行 VideoWriter.write 并在 finally 中释放 clip 资源
 
@@ -147,8 +186,4 @@ def run_writer(writer, video_quality, *clips_to_close):
     try:
         writer.write(video_quality=video_quality)
     finally:
-        for clip in clips_to_close:
-            try:
-                clip.close()
-            except Exception as close_exc:  # noqa: BLE001
-                logger.warning(f"关闭 clip 资源失败: {close_exc}")
+        close_clips(clips_to_close)

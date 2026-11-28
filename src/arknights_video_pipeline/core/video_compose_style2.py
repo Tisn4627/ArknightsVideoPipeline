@@ -26,6 +26,7 @@ from arknights_video_pipeline.core.utils import (
     resolve_font_path, load_formation_text, load_actions_text, get_switch_time,
 )
 from arknights_video_pipeline.core.video_compose_common import (
+    close_clips,
     logger,
     resolve_video_source,
     load_text_overlay_inputs,
@@ -268,6 +269,8 @@ def create_subtitle_clip(text, start, duration, text_config, project_root, outpu
 
 def compose_video(config):
     """根据 style2 配置合成视频：全屏视频 + 底部字幕"""
+    # 缺键兜底（同 style1）：手改 JSON 时给出默认值而非 KeyError
+    config = {**DEFAULT_CONFIG, **config}
     output_size = (config["output_width"], config["output_height"])
 
     # 解析视频源路径
@@ -287,65 +290,71 @@ def compose_video(config):
 
     # 收集所有 clip
     clips = [video]
+    try:
 
-    # 计算视频文件名信息
-    video_basename = os.path.splitext(os.path.basename(video_source))[0]
+        # 计算视频文件名信息
+        video_basename = os.path.splitext(os.path.basename(video_source))[0]
 
-    # 文本叠加
-    text_config = config.get("text_overlay", {})
-    if text_config.get("enabled", True):
-        logger.info("--- 底部字幕叠加 (style2) ---")
+        # 文本叠加
+        text_config = config.get("text_overlay", {})
+        if text_config.get("enabled", True):
+            logger.info("--- 底部字幕叠加 (style2) ---")
 
-        inputs = load_text_overlay_inputs(text_config, video_basename)
-        input_json = inputs["input_json"]
-        track_result = inputs["track_result"]
-        formation_config = inputs["formation_config"]
-        actions_config = inputs["actions_config"]
+            inputs = load_text_overlay_inputs(text_config, video_basename)
+            input_json = inputs["input_json"]
+            track_result = inputs["track_result"]
+            formation_config = inputs["formation_config"]
+            actions_config = inputs["actions_config"]
 
-        # 获取切换时间点
-        switch_time = get_switch_time(track_result)
-        video_duration = video.duration
-        logger.info(f"  编队字幕显示: 0s -> {switch_time:.2f}s")
-        logger.info(f"  操作字幕显示: {switch_time:.2f}s -> {video_duration:.2f}s")
+            # 获取切换时间点
+            switch_time = get_switch_time(track_result)
+            video_duration = video.duration
+            logger.info(f"  编队字幕显示: 0s -> {switch_time:.2f}s")
+            logger.info(f"  操作字幕显示: {switch_time:.2f}s -> {video_duration:.2f}s")
 
-        max_chars = text_config.get("max_chars_per_line", 20)
+            max_chars = text_config.get("max_chars_per_line", 20)
 
-        # 生成编队文本（水平编排）
-        formation_text = load_formation_text(input_json, formation_config)
-        if formation_text:
-            # style2: 将竖直编排转为水平编排
-            formation_text = text_to_horizontal(formation_text)
-            formation_duration = switch_time
-            if formation_duration > 0:
-                formation_clip = create_subtitle_clip(
-                    formation_text, 0, formation_duration, text_config, PROJECT_ROOT, output_size[0], output_size[1]
-                )
-                clips.append(formation_clip)
-                logger.info(f"  编队字幕已加载 ({len(formation_text)}字符)")
+            # 生成编队文本（水平编排）
+            formation_text = load_formation_text(input_json, formation_config)
+            if formation_text:
+                # style2: 将竖直编排转为水平编排
+                formation_text = text_to_horizontal(formation_text)
+                formation_duration = switch_time
+                if formation_duration > 0:
+                    formation_clip = create_subtitle_clip(
+                        formation_text, 0, formation_duration, text_config, PROJECT_ROOT, output_size[0], output_size[1]
+                    )
+                    clips.append(formation_clip)
+                    logger.info(f"  编队字幕已加载 ({len(formation_text)}字符)")
+            else:
+                logger.info("  编队文本为空，跳过")
+
+            # 生成操作文本（水平编排）并自动换行
+            actions_text = load_actions_text(input_json, actions_config)
+            if actions_text:
+                # style2: 将竖直编排转为水平编排
+                actions_text = text_to_horizontal(actions_text)
+                # 对操作文本进行自动换行处理
+                wrapped_text = wrap_text_by_units(actions_text, max_chars)
+                actions_duration = video_duration - switch_time
+                if actions_duration > 0:
+                    actions_clip = create_subtitle_clip(
+                        wrapped_text, switch_time, actions_duration, text_config, PROJECT_ROOT, output_size[0], output_size[1]
+                    )
+                    clips.append(actions_clip)
+                    logger.info(f"  操作字幕已加载 ({len(actions_text)}字符, 换行后 {len(wrapped_text)}字符)")
+            else:
+                logger.info("  操作文本为空，跳过")
+
+            logger.info("--- 字幕叠加配置完成 ---")
         else:
-            logger.info("  编队文本为空，跳过")
+            logger.info("底部字幕叠加已禁用")
 
-        # 生成操作文本（水平编排）并自动换行
-        actions_text = load_actions_text(input_json, actions_config)
-        if actions_text:
-            # style2: 将竖直编排转为水平编排
-            actions_text = text_to_horizontal(actions_text)
-            # 对操作文本进行自动换行处理
-            wrapped_text = wrap_text_by_units(actions_text, max_chars)
-            actions_duration = video_duration - switch_time
-            if actions_duration > 0:
-                actions_clip = create_subtitle_clip(
-                    wrapped_text, switch_time, actions_duration, text_config, PROJECT_ROOT, output_size[0], output_size[1]
-                )
-                clips.append(actions_clip)
-                logger.info(f"  操作字幕已加载 ({len(actions_text)}字符, 换行后 {len(wrapped_text)}字符)")
-        else:
-            logger.info("  操作文本为空，跳过")
-
-        logger.info("--- 字幕叠加配置完成 ---")
-    else:
-        logger.info("底部字幕叠加已禁用")
-
+    except BaseException:
+        # 异常发生在 clip 创建之后、run_writer 之前时，clip 尚未交给
+        # writer 释放，会泄漏解码器与文件句柄（批量处理会逐个累积）
+        close_clips(clips)
+        raise
     # 构建输出路径（支持用户配置的 output_dir，由 pipeline 注入）
     _, output_path = prepare_output_path(video_basename, config)
 

@@ -4,9 +4,22 @@
 """
 
 import json
+import logging
 import os
 
 from arknights_video_pipeline.core.utils import PROJECT_ROOT, load_config, save_default_config, MODULE_MAP
+
+logger = logging.getLogger(__name__)
+
+# 未知动作类型只告警一次，避免逐条刷屏
+_WARNED_UNKNOWN_ACTIONS: set[str] = set()
+
+
+def _as_int(value, default: int = 0) -> int:
+    """把外部 JSON 中的数值字段安全转为 int（拒绝 bool / 字符串）"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return int(value)
 
 # 操作类型映射（中英文）
 ACTION_TYPE_MAP = {
@@ -96,16 +109,23 @@ def get_oper_info(name, opers_map, config):
 def format_action(action, index, opers_map, config):
     """格式化单条操作"""
     action_type = action.get("type", "Deploy")
+    if action_type not in ACTION_TYPE_MAP:
+        # 未知类型（识别端新增动作）原先会原样输出英文，静默且难以察觉
+        if action_type not in _WARNED_UNKNOWN_ACTIONS:
+            _WARNED_UNKNOWN_ACTIONS.add(action_type)
+            logger.warning(f"未知的动作类型: {action_type!r}，将按原文输出")
     type_text = ACTION_TYPE_MAP.get(action_type, action_type)
     name = action.get("name", "")
     location = action.get("location", [])
+    if not isinstance(location, (list, tuple)):
+        location = []
     direction = action.get("direction", "")
-    pre_delay = action.get("pre_delay", 0)
-    post_delay = action.get("post_delay", 0)
+    pre_delay = _as_int(action.get("pre_delay", 0))
+    post_delay = _as_int(action.get("post_delay", 0))
     doc = action.get("doc", "")
-    kills = action.get("kills", 0)
-    costs = action.get("costs", 0)
-    cost_changes = action.get("cost_changes", 0)
+    kills = _as_int(action.get("kills", 0))
+    costs = _as_int(action.get("costs", 0))
+    cost_changes = _as_int(action.get("cost_changes", 0))
 
     parts = [f"{index}.{type_text}"]
 

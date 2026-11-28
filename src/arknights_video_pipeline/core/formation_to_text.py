@@ -16,16 +16,28 @@ DEFAULT_CONFIG = {
 }
 
 
+def _as_int(value, default: int = 0) -> int:
+    """把外部 JSON 中的数值字段安全转为 int
+
+    手改/第三方生成的作业 JSON 里这些字段可能是字符串、null 或 bool；
+    直接参与 `> 0` 比较会抛 TypeError 导致整个步骤失败，故统一兜底。
+    bool 是 int 子类，必须显式排除，否则 True 会被当成 1。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return int(value)
+
+
 def format_requirements(requirements, config):
     """格式化练度和模组信息"""
     if not requirements:
         return "", ""
 
-    elite = requirements.get("elite", 0)
-    level = requirements.get("level", 0)
-    skill_level = requirements.get("skill_level", 0)
-    module = requirements.get("module", 0)
-    potentiality = requirements.get("potentiality", 0)
+    elite = _as_int(requirements.get("elite", 0))
+    level = _as_int(requirements.get("level", 0))
+    skill_level = _as_int(requirements.get("skill_level", 0))
+    module = _as_int(requirements.get("module", 0))
+    potentiality = _as_int(requirements.get("potentiality", 0))
 
     # 练度行（默认值与 DEFAULT_CONFIG 中 show_requirements=False 保持一致）
     level_text = ""
@@ -56,8 +68,11 @@ def _format_oper_line(oper: dict, config: dict, prefix: str) -> str:
     opers 与 groups 内干员的行组装共用（两者仅前缀不同）。
     """
     name = oper.get("name", "未知")
-    skill = oper.get("skill", 1)
+    skill = _as_int(oper.get("skill", 1), default=1)
     requirements = oper.get("requirements", {})
+    if not isinstance(requirements, dict):
+        # 手改 JSON 可能把 requirements 写成字符串/列表
+        requirements = {}
 
     # 技能信息（默认值与 DEFAULT_CONFIG 中 show_skill=False 保持一致）
     skill_text = f"{skill}技能" if config.get("show_skill", False) else ""

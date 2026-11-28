@@ -521,6 +521,9 @@ def build_panel_highlight_clips(
 
     font_size = float(text_config.get("font_size", 25)) * float(text_config.get("font_scale", 1))
     measure_canvas = Canvas().font_family(font_path).font_size(font_size).padding(_PANEL_PADDING)
+    # 单行字形顶测量需要完整 render 一次。原实现在行循环内逐行调用，
+    # 行数 n 时是 O(n²) 次渲染；这里按"不同文本"去重后只测一次。
+    _single_top_cache: dict[str, int] = {}
     # 每行内容真实顶部（吸收行距取整误差），失败时回退等距行高
     line_tops = _measure_line_top_offsets(lines, measure_canvas)
     single_height = measure_canvas.render("0").height
@@ -531,11 +534,19 @@ def build_panel_highlight_clips(
     text_x = float(text_config.get("text_x", 50))
     text_y = float(text_config.get("text_y", 240))
 
+    def _single_top(text: str) -> int:
+        """带缓存的单行字形顶测量（同一文本只渲染一次）"""
+        cached = _single_top_cache.get(text)
+        if cached is None:
+            cached = _measure_single_line_glyph_top(text, measure_canvas)
+            _single_top_cache[text] = cached
+        return cached
+
     clips: list[TextClip] = []
     # 等距回退定位所需的基准字形顶（正常路径 line_tops 有效时不使用），
     # 提到循环外只测量一次；无 groups 时 lines 为空则跳过
     single_top_0 = (
-        _measure_single_line_glyph_top(lines[0], measure_canvas)
+        _single_top(lines[0])
         if lines and line_tops is None else 0.0
     )
     for i, (group_start, group_end) in enumerate(line_groups):
@@ -554,7 +565,7 @@ def build_panel_highlight_clips(
         # "块内行顶 - 单行字形顶"（回退时以等距行盒顶近似）定位，
         # 使高亮字形与主文本字形严格重合。
         for line_idx in range(group_start, min(group_end, len(lines))):
-            single_top = _measure_single_line_glyph_top(lines[line_idx], measure_canvas)
+            single_top = _single_top(lines[line_idx])
             if line_tops is not None:
                 line_offset = line_tops[line_idx] - single_top
             else:
