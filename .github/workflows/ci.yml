@@ -1,0 +1,54 @@
+# 持续集成：静态检查 + 单元测试
+#
+# 说明：
+# - 只在 Windows 上跑：识别/主题/标题栏依赖 winreg、DWM 等 Windows API；
+# - 依赖安装用 requirements.lock.txt（完整快照），保证与本地验证环境一致；
+# - GUI 相关测试通过 QT_QPA_PLATFORM=offscreen 在无显示环境运行；
+# - 跳过 slow 用例（需要真实视频，仓库不含素材）。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.lock.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.lock.txt
+          # --no-deps：依赖已由锁文件精确安装，避免再次解析导致版本漂移
+          python -m pip install -e . --no-deps
+
+      - name: Ruff
+        run: python -m ruff check src main.py gui.py script
+
+      - name: Pytest
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q
+
+      - name: CLI smoke
+        run: |
+          python main.py --help
+          python main.py --init-config pipeline
