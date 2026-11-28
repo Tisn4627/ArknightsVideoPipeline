@@ -10,6 +10,10 @@ gui.main_window - 主窗口
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 from PyQt6.QtCore import (
     QEvent,
     QObject,
@@ -597,9 +601,13 @@ class MainWindow(QMainWindow):
         # 服务信号（批量原生，带文件索引）
         self._service.file_started.connect(self._batch_list.set_file_running)
         self._service.file_progress.connect(self._batch_list.set_file_progress)
+        # 显式 QueuedConnection：lambda 没有接收者 QObject，PyQt 无法据此
+        # 判定线程归属；若退化为 Direct 就会在 worker 线程里直接操作控件。
+        # 显式排队后该回调一定在主线程执行。
         self._service.file_finished.connect(
             lambda idx, success, _report, cancelled:
-                self._batch_list.set_file_finished(idx, success, cancelled)
+                self._batch_list.set_file_finished(idx, success, cancelled),
+            Qt.ConnectionType.QueuedConnection,
         )
         self._service.overall_progress.connect(self._progress_card.set_progress)
         self._service.log_emitted.connect(self._log_viewer.append)
@@ -1088,16 +1096,29 @@ class MainWindow(QMainWindow):
                 # 强制终止以确保进程能退出
                 if self._service.is_running():
                     self._service.force_terminate_workers(timeout_ms=2000)
-                self._gui_config.save()
-                self._config.save_all()
+                self._save_configs_safely()
                 event.accept()
             else:
                 event.ignore()
         else:
             _shutdown_tool_dialogs()
-            self._gui_config.save()
-            self._config.save_all()
+            self._save_configs_safely()
             event.accept()
+
+    def _save_configs_safely(self) -> None:
+        """关闭窗口前保存配置；保存失败不能让窗口关不掉
+
+        旧实现在 closeEvent 里直接调用 save_all()，磁盘只读/写满时异常
+        逃出事件处理函数，event.accept() 不再执行，用户会看到"点关闭没反应"。
+        """
+        try:
+            self._gui_config.save()
+        except Exception as exc:  # noqa: BLE001 - 关闭流程不允许抛出
+            logger.warning(f"保存 GUI 配置失败: {exc}")
+        try:
+            self._config.save_all()
+        except Exception as exc:  # noqa: BLE001 - 关闭流程不允许抛出
+            logger.warning(f"保存流水线配置失败: {exc}")
 
     # ── Material 消息对话框快捷方法 ─────────────────────
     # 取代 QMessageBox，避免 OK / Yes / No 按钮被默认 QSS 裁切/遮挡

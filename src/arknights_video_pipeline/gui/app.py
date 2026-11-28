@@ -6,6 +6,7 @@ gui.app - QApplication 初始化
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 
@@ -18,6 +19,9 @@ from arknights_video_pipeline.gui.assets.app_icon import (
 )
 from arknights_video_pipeline.gui.theme import theme_controller
 from arknights_video_pipeline.gui.theme.font_manager import FontManager
+from arknights_video_pipeline.gui.theme.motion import Motion
+
+logger = logging.getLogger(__name__)
 
 
 class _WheelGuard(QObject):
@@ -60,6 +64,11 @@ def create_application(argv: list[str]) -> QApplication:
     # 注册内置字体（Roboto / Noto Sans SC），缺失时静默回退系统字体
     FontManager.load()
 
+    # 动效开关：原先是类级可变全局且无人初始化，测试/低配机器只能外部
+    # 改写。这里在应用初始化时显式恢复默认值，保证行为可预期。
+    Motion.enabled = True
+    logger.debug("动效开关已初始化为启用")
+
     # 应用 Material Design 3 主题（统一由 ThemeController 调度：
     # QSS + QPalette + 全局字体，并向已订阅的组件广播 theme_changed）
     theme_controller().apply(dark=False, app=app)
@@ -74,6 +83,9 @@ def _hard_exit(exit_code: int | None) -> None:
     退出。长步骤（MAA/track/compose 可达数百秒）中的 worker 无法及时
     响应 cancel，即使 QThread.terminate() 也可能对 C 扩展内部阻塞无效。
     os._exit 是最终兜底，确保进程不残留。
+
+    注意：os._exit 会跳过 atexit，因此必须显式 flush 输出流并关闭
+    日志系统，否则 RotatingFileHandler 缓冲区里的最后若干行会丢失。
     """
     code = exit_code if isinstance(exit_code, int) else 0
     for _s in (sys.stdout, sys.stderr):
@@ -82,6 +94,10 @@ def _hard_exit(exit_code: int | None) -> None:
                 _s.flush()
             except Exception:
                 pass
+    try:
+        logging.shutdown()
+    except Exception:
+        pass
     os._exit(code)
 
 
@@ -102,6 +118,8 @@ def main() -> int:
         sys.stderr.write(f"[配置错误] {exc}\n")
         exit_code = 2
     except Exception as exc:
+        # 单行提示之外再落到 logger，便于打包后通过日志文件排障
+        logger.exception("GUI 启动失败: %s", exc)
         sys.stderr.write(f"[启动失败] {exc}\n")
         exit_code = 1
 

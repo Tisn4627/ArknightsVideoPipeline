@@ -20,7 +20,7 @@ from typing import Any
 
 from PyQt6.QtCore import QObject
 
-from arknights_video_pipeline.core.utils import PROJECT_ROOT
+from arknights_video_pipeline.core.utils import PROJECT_ROOT, atomic_write_json
 from arknights_video_pipeline.gui.theme.hct import normalize_hex
 from arknights_video_pipeline.gui.theme.scheme import BASELINE_SEED
 
@@ -85,12 +85,16 @@ class GuiConfig(QObject):
             self._data = dict(_GUI_DEFAULTS)
 
     def save(self) -> None:
-        """持久化当前配置到 ``config/gui.json``"""
+        """持久化当前配置到 ``config/gui.json``（原子写）
+
+        原实现直接覆写：写到一半被强杀会留下截断 JSON，而 _load 对损坏
+        文件静默回落默认值，随后任何 setter 触发 save 都会把用户原来的
+        主题/语言/种子色彻底覆盖掉。改为原子写后至少不会产生半截文件。
+        """
         os.makedirs(self._config_dir, exist_ok=True)
         try:
-            with open(self._config_path, "w", encoding="utf-8") as f:
-                json.dump(self._data, f, indent=4, ensure_ascii=False)
-        except OSError as exc:
+            atomic_write_json(self._config_path, self._data)
+        except (OSError, TypeError) as exc:
             logger.error("GUI 配置文件写入失败 (%s): %s", self._config_path, exc)
 
     def reload(self) -> None:
