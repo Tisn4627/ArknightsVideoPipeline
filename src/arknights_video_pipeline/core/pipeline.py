@@ -197,6 +197,33 @@ class Pipeline:
         )
         self.logger.info("=" * 60)
 
+    # ── 步骤收尾模板（5 个 step_* 共用）─────────────────────
+
+    def _mark_step_failed(self, result: StepResult, exc: BaseException) -> None:
+        """统一的失败标记：错误文案 + 原始异常类型
+
+        原始类型经 PipelineStepError.cause 传到报告（metadata.error_type），
+        否则报告里只剩一句字符串，排障无法区分超时/配置/数据错误。
+        """
+        try:
+            result.mark_failed(str(exc))
+        except ValueError:
+            # 已进入终态（如先 mark_success 后才发现问题）：保留首个终态，
+            # 不让状态守卫把真正的异常盖掉
+            self.logger.debug(
+                f"步骤 {result.name} 已是终态，保留原状态（异常: {exc}）"
+            )
+        # 若是已包装的 PipelineStepError，优先记录它携带的原始异常类型
+        cause = getattr(exc, "cause", None)
+        result.metadata.setdefault(
+            "error_type", type(cause).__name__ if cause else type(exc).__name__
+        )
+
+    def _finish_step(self, result: StepResult, start: float) -> None:
+        """统一的步骤收尾：耗时统计 + 报告落盘（异常路径同样执行）"""
+        result.elapsed = round(time.time() - start, 2)
+        self.report.steps.append(result)
+
     # ── 步骤1：视频转 copilot JSON ─────────────────────────
 
     def _backend_config(self, backend_name: str) -> dict[str, Any]:
@@ -319,13 +346,12 @@ class Pipeline:
                     "errors": retry_errors,
                     "failed": True,
                 }
-            result.mark_failed(str(exc))
+            self._mark_step_failed(result, exc)
             raise PipelineStepError(
                 str(exc), step_name="video_to_copilot", step_index=1, cause=exc
             ) from exc
         finally:
-            result.elapsed = round(time.time() - start, 2)
-            self.report.steps.append(result)
+            self._finish_step(result, start)
 
         return result
 
@@ -393,13 +419,12 @@ class Pipeline:
             self.logger.info(f"输出文件: {self.formation_text_path}")
 
         except Exception as exc:
-            result.mark_failed(str(exc))
+            self._mark_step_failed(result, exc)
             raise PipelineStepError(
                 str(exc), step_name="formation_to_text", step_index=2, cause=exc
             ) from exc
         finally:
-            result.elapsed = round(time.time() - start, 2)
-            self.report.steps.append(result)
+            self._finish_step(result, start)
 
         return result
 
@@ -448,13 +473,12 @@ class Pipeline:
             self.logger.info(f"输出文件: {self.actions_text_path}")
 
         except Exception as exc:
-            result.mark_failed(str(exc))
+            self._mark_step_failed(result, exc)
             raise PipelineStepError(
                 str(exc), step_name="actions_to_text", step_index=3, cause=exc
             ) from exc
         finally:
-            result.elapsed = round(time.time() - start, 2)
-            self.report.steps.append(result)
+            self._finish_step(result, start)
 
         return result
 
@@ -536,13 +560,12 @@ class Pipeline:
             self.logger.info(f"输出文件: {self.track_result_path}")
 
         except Exception as exc:
-            result.mark_failed(str(exc))
+            self._mark_step_failed(result, exc)
             raise PipelineStepError(
                 str(exc), step_name="track_startbutton", step_index=4, cause=exc
             ) from exc
         finally:
-            result.elapsed = round(time.time() - start, 2)
-            self.report.steps.append(result)
+            self._finish_step(result, start)
 
         return result
 
@@ -664,13 +687,12 @@ class Pipeline:
             self.logger.info(f"输出视频: {self.output_video_path}")
 
         except Exception as exc:
-            result.mark_failed(str(exc))
+            self._mark_step_failed(result, exc)
             raise PipelineStepError(
                 str(exc), step_name="video_compose", step_index=5, cause=exc
             ) from exc
         finally:
-            result.elapsed = round(time.time() - start, 2)
-            self.report.steps.append(result)
+            self._finish_step(result, start)
 
         return result
 
