@@ -17,6 +17,7 @@ from typing import List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from arknights_video_recognition.vision.image_io import imread_unicode
 from arknights_video_recognition.config.settings import (
     BATTLE_DATA_PATH,
     BATTLE_OPERS_FLAG_TEMPLATE,
@@ -73,9 +74,13 @@ class DeploymentAnalyzer:
 
     def __init__(self, flag_template_path: Optional[str] = None):
         path = flag_template_path or str(BATTLE_OPERS_FLAG_TEMPLATE)
-        tpl = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+        # 用 imread_unicode 而非 cv2.imread：后者在中文路径下返回 None
+        tpl = imread_unicode(path, cv2.IMREAD_GRAYSCALE)
         if tpl is None:
-            raise RuntimeError(f"读取 BattleOpersFlag 模板失败：{path}")
+            raise RuntimeError(
+                f"读取 BattleOpersFlag 模板失败：{path}"
+                "（文件不存在或路径含非 ASCII 字符导致读取失败）"
+            )
         self._flag_gray = tpl
         self._flag_roi = list(DEPLOYMENT_FLAG_ROI)
         self._flag_thr = float(DEPLOYMENT_FLAG_THRESHOLD)
@@ -109,7 +114,12 @@ class DeploymentAnalyzer:
                     nm = info.get("name")
                     if r is not None and nm:
                         self._char_rarities[nm] = int(r)
-        except Exception:
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            # 数据缺失只降级稀有度尺度表（小车匹配精度下降），
+            # 但必须留痕，否则"匹配不到"永远查不到原因
+            logger.warning(
+                "读取 battle_data.json 失败，稀有度尺度表降级为默认值: %s", exc
+            )
             self._char_rarities = {}
 
     # --- 职业识别（对齐 Maa BattleOperRole） -----------------------------
@@ -127,11 +137,20 @@ class DeploymentAnalyzer:
             ``{role_name: bgr_template_ndarray}``。缺失文件跳过，不抛异常。
         """
         out: dict = {}
+        missing: list[str] = []
         for role, fname in self._ROLE_TEMPLATES.items():
             tpl_path = BATTLE_OPER_ROLE_DIR / fname
-            tpl = cv2.imread(str(tpl_path), cv2.IMREAD_COLOR)
+            tpl = imread_unicode(str(tpl_path), cv2.IMREAD_COLOR)
             if tpl is not None:
                 out[role] = tpl
+            else:
+                missing.append(fname)
+        if missing:
+            # 缺模板会导致整类职业无法识别（进而身份匹配退化），必须可见
+            logger.warning(
+                "职业模板加载失败 %d/%d 个（缺失或路径不可读）: %s",
+                len(missing), len(self._ROLE_TEMPLATES), ", ".join(missing),
+            )
         return out
 
     def _classify_role(

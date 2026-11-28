@@ -8,6 +8,7 @@
 """
 
 import json
+import threading
 
 from arknights_video_recognition.config.settings import (
     CONFIG_DIR,
@@ -16,7 +17,10 @@ from arknights_video_recognition.config.settings import (
 ROI_FILE = CONFIG_DIR / "roi.json"
 
 # 模块级缓存：首次读盘后缓存完整映射，后续调用直接返回，避免重复 IO。
+# 主包会从多个 worker 线程并发调用识别，懒加载必须加锁，否则首次并发
+# 会重复解析整份 roi.json（并各自返回不同对象）。
 _ROI_CACHE: dict | None = None
+_ROI_LOCK = threading.Lock()
 
 
 def load_roi():
@@ -29,18 +33,22 @@ def load_roi():
     -------
     dict
         ``{task_name: task_definition}``，来自 ``resource/config/roi.json``。
+        返回的是共享对象，调用方只读，不得修改。
     """
     global _ROI_CACHE
     if _ROI_CACHE is None:
-        with open(ROI_FILE, encoding="utf-8") as f:
-            _ROI_CACHE = json.load(f)
+        with _ROI_LOCK:
+            if _ROI_CACHE is None:
+                with open(ROI_FILE, encoding="utf-8") as f:
+                    _ROI_CACHE = json.load(f)
     return _ROI_CACHE
 
 
 def clear_roi_cache():
     """清空 ROI 缓存，下次调用 :func:`load_roi` 将重新读盘（供测试使用）。"""
     global _ROI_CACHE
-    _ROI_CACHE = None
+    with _ROI_LOCK:
+        _ROI_CACHE = None
 
 
 def get_roi(task_name):

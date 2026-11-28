@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 from pathlib import Path
 from typing import Optional, List, Tuple
 
 import cv2
 import numpy as np
 
+from arknights_video_recognition.vision.image_io import imread_unicode
 from arknights_video_recognition.config.settings import (
     SUPPORT_EMPTY_THRESHOLD, START_BUTTON_STABLE_FRAMES,
     SUPPORT_DETECT_MAX_SEC, DATA_DIR, SUPPORT_SLOT_ROI,
@@ -22,6 +24,8 @@ from arknights_video_recognition.config.settings import (
 )
 from arknights_video_recognition.formation.analyzer import FormationOper
 from arknights_video_recognition.formation.avatar_loader import load_resource_avatar
+
+logger = logging.getLogger(__name__)
 
 # 槽位匹配分数低于该值视为非编队页面
 _NOT_FORMATION_PAGE_SCORE = 0.3
@@ -39,9 +43,12 @@ class SupportOperatorRecognizer:
         self.avatar_dir = Path(avatar_dir)
         self.template_path = Path(support_template_path)
         # 读助战空槽模板（BGR）；失败直接抛错
-        self.support_template = cv2.imread(str(self.template_path))
+        self.support_template = imread_unicode(str(self.template_path))
         if self.support_template is None:
-            raise RuntimeError(f"读取助战空槽模板失败：{self.template_path}")
+            raise RuntimeError(
+                f"读取助战空槽模板失败：{self.template_path}"
+                "（文件不存在或路径含非 ASCII 字符导致读取失败）"
+            )
         self._slot_roi = list(SUPPORT_SLOT_ROI)  # [x, y, w, h]
         # 空模板灰度只需转换一次：缓存为实例属性，_slot_match_score 直接复用
         self._tpl_gray = cv2.cvtColor(self.support_template, cv2.COLOR_BGR2GRAY)
@@ -76,9 +83,22 @@ class SupportOperatorRecognizer:
             dict(algorithm=1, trees=5), dict(checks=50)  # FLANN_INDEX_KDTREE
         )
         self._lib_sift: List[Tuple[str, list, np.ndarray]] = []
+        load_failed = 0
         for fn in self._avatar_files:
-            bgra = cv2.imread(str(self.avatar_dir / fn), cv2.IMREAD_UNCHANGED)
+            # imread_unicode：头像库路径通常在 resource/avatar 下，仓库路径
+            # 含中文时 cv2.imread 会整库静默读空（助战识别永久失效）
+            bgra = imread_unicode(
+                str(self.avatar_dir / fn), cv2.IMREAD_UNCHANGED
+            )
             if bgra is None or bgra.ndim != 3 or bgra.shape[2] != 4:
+                load_failed += 1
+                if load_failed == 1:
+                    # 只报第一次：整库路径不可读时逐个告警会刷满日志
+                    logger.warning(
+                        "头像库加载失败（首个: %s），助战识别可能退化；"
+                        "请检查路径是否含非 ASCII 字符或文件是否损坏",
+                        self.avatar_dir / fn,
+                    )
                 continue
             g = cv2.cvtColor(bgra[:, :, :3], cv2.COLOR_BGR2GRAY)
             kp, des = self._sift.detectAndCompute(g, None)

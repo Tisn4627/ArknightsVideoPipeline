@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -14,6 +15,7 @@ import numpy as np
 
 from arknights_video_recognition.config.roi import load_roi
 from arknights_video_recognition.config.settings import TEMPLATE_DIR
+from arknights_video_recognition.vision.image_io import imread_unicode
 from arknights_video_recognition.vision.multi_matcher import MultiMatcher, MatchResult
 from arknights_video_recognition.vision.region_ocrer import RegionOCRer, RegionOcrResult
 
@@ -22,22 +24,29 @@ logger = logging.getLogger(__name__)
 # 模板图缓存：按模板任务名缓存解码后的 ndarray，避免同一模板反复读盘解码。
 # 下游 MultiMatcher 仅读取模板（matchTemplate 不修改输入），缓存原数组即可，
 # 语义与每次重新解码保持一致。
-_TEMPLATE_CACHE: dict[str, np.ndarray | None] = {}
+# 加锁：主包多线程并发识别时会同时命中首次加载；读缓存也是共享可变 dict，
+# 统一在锁内访问（稳态代价可忽略）。
+# 加载失败不写缓存：资源补全后无需重启进程即可恢复。
+_TEMPLATE_CACHE: dict[str, np.ndarray] = {}
+_TEMPLATE_LOCK = threading.Lock()
 
 
 def _load_template_cached(templ_task_name: str, template_path) -> np.ndarray | None:
     """读取并缓存模板图，缺失或解码失败时返回 ``None`` 并告警。"""
-    if templ_task_name in _TEMPLATE_CACHE:
-        return _TEMPLATE_CACHE[templ_task_name]
+    with _TEMPLATE_LOCK:
+        cached = _TEMPLATE_CACHE.get(templ_task_name)
+    if cached is not None:
+        return cached
     template: np.ndarray | None = None
     if template_path.is_file():
-        # Windows 上 cv2.imread 无法打开非 ASCII 路径（用户名为中文时
-        # 整个模板目录不可读），改用 fromfile+imdecode 读取
-        buf = np.fromfile(str(template_path), dtype=np.uint8)
-        template = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        # 统一走 imread_unicode（fromfile+imdecode）：cv2.imread 在非 ASCII
+        # 路径下会静默返回 None
+        template = imread_unicode(str(template_path), cv2.IMREAD_COLOR)
     if template is None:
         logger.warning("模板加载失败（文件缺失或不可解码）: %s", template_path)
-    _TEMPLATE_CACHE[templ_task_name] = template
+        return None
+    with _TEMPLATE_LOCK:
+        _TEMPLATE_CACHE[templ_task_name] = template
     return template
 
 

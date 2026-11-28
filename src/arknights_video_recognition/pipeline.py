@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -42,6 +43,8 @@ from arknights_video_recognition.formation import FormationAnalyzer, FormationOp
 from arknights_video_recognition.ocr.engine import OcrEngine
 from arknights_video_recognition.stage import StageRecognizer
 from arknights_video_recognition.video import VideoFrames, VideoSlicer
+
+logger = logging.getLogger(__name__)
 
 
 # --- battle Action → copilot Action 的字符串映射表 -------------------------
@@ -257,6 +260,13 @@ class VideoRecognitionPipeline:
                 ocr_engine=self.ocr_engine,
             )
             clips = slicer.slice()
+            if not clips:
+                # 空切片意味着后续只会产出 SpeedUp/SkillDaemon 的"结构合法但
+                # 毫无用处"的作业（下游流水线会当成识别成功），必须显式失败
+                raise StageNotRecognizedError(
+                    "切片结果为空：未识别到任何战斗片段（视频过短、元数据缺失"
+                    "或帧率异常）。请确认视频完整且包含编队页与战斗过程"
+                )
 
             # 5) 推断 battle actions
             # 对齐 Maa：m_formation 来自 BattleFormationAnalyzer，包含助战干员；
@@ -282,27 +292,33 @@ class VideoRecognitionPipeline:
             # 对齐 Maa：copilot opers 列表包含全部 m_formation（含助战干员）。
             job = CopilotJob(stage_name=stage_id, minimum_required=MINIMUM_REQUIRED)
             for fo in formation_opers:
-                job.add_oper(fo.name, skill=0)
+                # MAA copilot 的 skill 取 1..3，0 不是合法技能序号；识别结果
+                # 不区分技能序号，统一给 1（与 core.recognition_backend
+                # _normalize_copilot 的默认值一致）
+                job.add_oper(fo.name, skill=1)
             job.add_speedup()
             for act in copilot_actions:
                 job.add_action(act)
             job.add_skill_daemon()
             job.set_doc(title=f"MAA AI - {stage_id}")
 
-            # 8) 校验：有问题只警告不阻断
+            # 8) 校验：致命问题直接失败（否则 MAA 执行到该动作会卡死），
+            #    非致命问题记日志并随结果返回，便于上层写入报告
             problems = job.validate()
             if problems:
-                print("警告：作业校验发现问题：", file=sys.stderr)
                 for p in problems:
-                    print(f"  - {p}", file=sys.stderr)
+                    logger.warning("作业校验发现问题: %s", p)
 
             # 9) 输出
             out_path = self._resolve_output_path(output_path, stage_id, video_path)
+            job_dict = job.to_dict(with_video_time=with_video_time)
+            if problems:
+                job_dict.setdefault("doc", {})["validation_warnings"] = list(problems)
             if out_path is not None:
                 job.save(out_path, with_video_time=with_video_time)
             self.last_output_path = out_path
 
-            return job.to_dict(with_video_time=with_video_time)
+            return job_dict
         finally:
             video_frames.release()
 

@@ -5,16 +5,25 @@
 """
 from __future__ import annotations
 
+import logging
+import threading
 from pathlib import Path
 from typing import Tuple
 
 import cv2
 import numpy as np
 
+from arknights_video_recognition.vision.image_io import imread_unicode
 from arknights_video_recognition.config.settings import AVATAR_DIR
 
+logger = logging.getLogger(__name__)
+
 # 缓存：filename -> (BGR, charId)
+# 主包会从多个 worker 线程并发调用识别，模块级缓存必须加锁；
+# 同时设上限，避免异常输入导致无界增长（正常只有十几个文件）
 _cache: dict[str, Tuple[np.ndarray, str]] = {}
+_CACHE_LOCK = threading.Lock()
+_MAX_CACHE_SIZE = 1024
 
 
 def _extract_char_id(filename: str) -> str:
@@ -52,15 +61,24 @@ def load_resource_avatar(filename: str) -> Tuple[np.ndarray | None, str]:
     tuple
         (BGR numpy 数组, charId 字符串)。失败返回 (None, "")。
     """
-    if filename in _cache:
-        return _cache[filename]
+    # 读缓存加锁（写缓存是幂等的 dict 赋值，GIL 下原子，最多重复计算一次）
+    with _CACHE_LOCK:
+        cached = _cache.get(filename)
+    if cached is not None:
+        return cached
+
+    if len(_cache) >= _MAX_CACHE_SIZE:
+        with _CACHE_LOCK:
+            if len(_cache) >= _MAX_CACHE_SIZE:
+                _cache.clear()
+                logger.debug("头像缓存达到上限，已清空")
 
     path = AVATAR_DIR / filename
     if not path.is_file():
         _cache[filename] = (None, "")
         return None, ""
 
-    bgra = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    bgra = imread_unicode(str(path), cv2.IMREAD_UNCHANGED)
     if bgra is None or bgra.ndim != 3 or bgra.shape[2] != 4:
         _cache[filename] = (None, "")
         return None, ""

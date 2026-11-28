@@ -60,9 +60,18 @@ class OperatorDetector:
 
     def __init__(self, model_path: Optional[str] = None):
         path = Path(model_path) if model_path else ONNX_DIR / "operators_det.onnx"
-        # 仅用 CPU 提供器，避免沙箱无 GPU/CUDA 时报错
+        # 仅用 CPU 提供器，避免沙箱无 GPU/CUDA 时报错。
+        # 显式限制算子线程数：批量识别时每个 Pipeline 实例都会新建会话，
+        # 默认按核数开线程会让 N 个会话互相抢占（总线程数 N×cores），
+        # 表现为"并发比串行还慢"
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        options.inter_op_num_threads = 1
+        options.graph_optimization_level = (
+            ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        )
         self.session = ort.InferenceSession(
-            str(path), providers=["CPUExecutionProvider"]
+            str(path), sess_options=options, providers=["CPUExecutionProvider"]
         )
 
         inp = self.session.get_inputs()[0]
